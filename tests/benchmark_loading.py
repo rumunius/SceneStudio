@@ -118,6 +118,50 @@ def run_benchmark(base_url: str, runs: int) -> dict:
             **settle_shape,
         })
 
+    switch_samples = []
+    switch_shapes = {}
+    for run_index in range(runs):
+        for visit_index, scene_id in enumerate(("libero-1", "libero-2", "libero-1")):
+            switched, response_bytes, elapsed_ms = request_json(
+                base_url,
+                "/api/load_public",
+                {"scene_id": scene_id, "init_state_id": 0 if scene_id == "libero-1" else 1, "shadows": False},
+            )
+            shape = validate_load_response(switched)
+            meta = switched.get("meta") or {}
+            assert meta.get("scene_id") == scene_id, f"requested {scene_id}, received {meta.get('scene_id')}"
+            switch_shapes[scene_id] = shape
+            if visit_index > 0:
+                switch_samples.append({"run": run_index + 1, "scene_id": scene_id,
+                                       "elapsed_ms": round(elapsed_ms, 1),
+                                       "response_bytes": response_bytes, **shape})
+
+    public_scene, _, _ = request_json(
+        base_url,
+        "/api/load_public",
+        {"scene_id": "libero-1", "init_state_id": 0, "shadows": False},
+    )
+    custom_data, custom_bytes, custom_ms = request_json(
+        base_url,
+        "/api/build_custom",
+        {"spec": public_scene["spec"], "settle_steps": 0, "shadows": False},
+    )
+    assert custom_data.get("mode") == "custom", "custom scene response has the wrong mode"
+    assert custom_data.get("geometry", {}).get("geoms"), "custom scene response has no geometry"
+    restored_scene, restored_bytes, restored_ms = request_json(
+        base_url,
+        "/api/load_public",
+        {"scene_id": "libero-1", "init_state_id": 0, "shadows": False},
+    )
+    assert (restored_scene.get("meta") or {}).get("scene_id") == "libero-1"
+    custom_transition = {
+        "custom_build": {"elapsed_ms": round(custom_ms, 1), "response_bytes": custom_bytes,
+                         "geom_count": len(custom_data["geometry"]["geoms"])},
+        "return_to_cached_public": {"elapsed_ms": round(restored_ms, 1),
+                                     "response_bytes": restored_bytes,
+                                     **validate_load_response(restored_scene)},
+    }
+
     return {
         "captured_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "base_url": base_url,
@@ -127,6 +171,12 @@ def run_benchmark(base_url: str, runs: int) -> dict:
         "cold_load": cold_load,
         "warm_load": summarize(load_samples),
         "manual_settle": summarize(settle_samples),
+        "public_switch_sequence": {
+            "sequence": ["libero-1", "libero-2", "libero-1"],
+            "measured_visits": switch_samples,
+            "scene_shapes": switch_shapes,
+        },
+        "public_custom_public_transition": custom_transition,
     }
 
 

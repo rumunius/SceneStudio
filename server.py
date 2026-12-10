@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -410,6 +411,7 @@ class StudioEngine:
 
     def __init__(self):
         self.env = None
+        self._public_env_cache: OrderedDict[str, object] = OrderedDict()
         self.mode = "idle"
         self.play_mode = False
         self.play_snapshot = None
@@ -632,7 +634,7 @@ class StudioEngine:
             raise RuntimeError(payload)
         return payload
 
-    def _close_env(self):
+    def _reset_play_context(self):
         self.play_mode = False
         self.play_snapshot = None
         self._clear_teleop_input()
@@ -642,13 +644,33 @@ class StudioEngine:
         self.play_goal_since = []
         self.play_all_success_step = None
         self.play_cached_goal_status = None
+
+    def _close_env(self, cache_public: bool = False):
+        self._reset_play_context()
         if self.env is not None:
-            try:
-                self.env.close()
-            except Exception:
-                pass
+            scene_id = self.current_meta.get("scene_id") if self.mode == "public" else None
+            if cache_public and scene_id:
+                previous = self._public_env_cache.pop(scene_id, None)
+                if previous is not None and previous is not self.env:
+                    try:
+                        previous.close()
+                    except Exception:
+                        pass
+                self._public_env_cache[scene_id] = self.env
+                self._public_env_cache.move_to_end(scene_id)
+                while len(self._public_env_cache) > 1:
+                    _, evicted = self._public_env_cache.popitem(last=False)
+                    try:
+                        evicted.close()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self.env.close()
+                except Exception:
+                    pass
             self.env = None
-            self.last_obs = None
+        self.last_obs = None
 
     def _is_scene_settled(self) -> bool:
         """Check whether free-joint objects and EEF are physically calm enough to pause stepping."""
@@ -1429,31 +1451,52 @@ class StudioEngine:
         if scene is None:
             raise ValueError(f"Unknown public scene: {scene_id}")
 
-        self._close_env()
+        same_active_scene = (
+            self.env is not None
+            and self.mode == "public"
+            and self.current_meta.get("scene_id") == scene_id
+        )
+        cached_env = self._public_env_cache.pop(scene_id, None) if not same_active_scene else None
+        if same_active_scene:
+            env = self.env
+            self._reset_play_context()
+        else:
+            self._close_env(cache_public=True)
+            env = cached_env
         suite = benchmark.get_benchmark_dict()[scene["suite"]](task_order_index=0)
         task = suite.get_task(scene["task_id"])
         bddl_path = Path(suite.get_task_bddl_file_path(scene["task_id"]))
         bddl_text = bddl_path.read_text(encoding="utf-8")
+        if env is None:
+            env = OffScreenRenderEnv(
+                bddl_file_name=str(bddl_path),
+                camera_heights=128,
+                camera_widths=128,
+                horizon=scene.get("max_steps", 600) + 50,
+                ignore_done=True,
+                control_freq=20,
+            )
+        try:
+            env.seed(scene.get("seed", 42))
+            _disable_camera_observables(env)
+            env.reset()
 
-        env = OffScreenRenderEnv(
-            bddl_file_name=str(bddl_path),
-            camera_heights=128,
-            camera_widths=128,
-            horizon=scene.get("max_steps", 600) + 50,
-            ignore_done=True,
-            control_freq=20,
-        )
-        env.seed(scene.get("seed", 42))
-        _disable_camera_observables(env)
-        env.reset()
-
-        states_file = Path(get_libero_path("init_states")) / task.problem_folder / task.init_states_file
-        states = torch.load(states_file, map_location="cpu", weights_only=False)
-        idx = scene["init_state_id"] if init_state_id is None else int(init_state_id)
-        idx = max(0, min(idx, len(states) - 1))
-        obs = env.set_init_state(states[idx])
-        for _ in range(10):
-            obs, _, _, _ = env.step([0, 0, 0, 0, 0, 0, -1])
+            states_file = Path(get_libero_path("init_states")) / task.problem_folder / task.init_states_file
+            states = torch.load(states_file, map_location="cpu", weights_only=False)
+            idx = scene["init_state_id"] if init_state_id is None else int(init_state_id)
+            idx = max(0, min(idx, len(states) - 1))
+            obs = env.set_init_state(states[idx])
+            for _ in range(10):
+                obs, _, _, _ = env.step([0, 0, 0, 0, 0, 0, -1])
+        except BaseException:
+            try:
+                env.close()
+            except Exception:
+                pass
+            if self.env is env:
+                self.env = None
+                self.last_obs = None
+            raise
 
         self.env = env
         self.last_obs = obs
@@ -1481,7 +1524,7 @@ class StudioEngine:
 
         bddl_text = build_bddl(spec)
         self._tmp_bddl.write_text(bddl_text, encoding="utf-8")
-        self._close_env()
+        self._close_env(cache_public=True)
 
         env = OffScreenRenderEnv(
             bddl_file_name=str(self._tmp_bddl),
