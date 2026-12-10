@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import base64
+import copy
+import datetime
+import hashlib
 import io
 import json
 import math
@@ -19,13 +22,30 @@ from urllib.parse import urlparse
 
 import mujoco
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 STUDIO_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = Path(os.environ.get("STUDIO_WORKSPACE", "/workspace")).resolve()
 STATIC_DIR = STUDIO_DIR / "static"
 PROJECTS_DIR = STUDIO_DIR / "projects"
+REPLAYS_DIR = STUDIO_DIR / "replays"
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Continuous 20Hz teleoperation parameters (upper-bound aligned to LIBERO OSC_POSE)
+TELEOP_CONTROL_HZ = 20
+TELEOP_DT = 1.0 / TELEOP_CONTROL_HZ  # 0.05s per native env.step
+TELEOP_V_MAX = 0.26          # m/s per axis (LIBERO box-bounded, near OSC full output)
+TELEOP_W_MAX = 1.40          # rad/s per axis
+TELEOP_SHIFT_SCALE = 0.25    # Shift breath-hold speed multiplier
+TELEOP_KP_POS = 0.032        # m for full 1.0 OSC command
+TELEOP_KP_ROT = 0.30         # rad for full 1.0 OSC command
+TELEOP_MAX_LEAD_POS = 0.045  # anti-windup clamp (m)
+TELEOP_MAX_LEAD_ROT = 0.40   # anti-windup clamp (rad)
+TELEOP_GRIPPER_STEPS = 18    # Panda gripper full open/close duration at 20Hz
+TELEOP_SETTLE_MAX_STEPS = 25 # Auto-settle tail cap after releasing keys/gripper
+TELEOP_DEADMAN_SEC = 0.45    # Stop motion if client heartbeat lapses
+TELEOP_CAM_STRIDE_3D = 4     # Refresh side preview cams every N steps in 3D viewport mode
+TELEOP_MAX_UNDO = 200        # Max pause checkpoints retained for Play Mode undo/redo
 
 if str(STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(STUDIO_DIR))
@@ -34,6 +54,73 @@ if str(WORKSPACE_DIR) not in sys.path:
 
 from bddl_builder import build_bddl, export_scene_pack, normalize_task_name, verify_scene_pack_entry
 from catalog import ARENA_BY_ID, ARENA_BY_PROBLEM, ASSET_REGIONS, FIXTURE_TYPES, get_catalog
+from evaluation_adapters.libero.replay import ReplayWriter
+from evaluation_adapters.libero.scoring import GoalScore
+
+
+def _disable_camera_observables(env):
+    """Disable robosuite per-step *_image observables so pure physics env.step runs at ~9ms instead of ~110ms."""
+    try:
+        core = env.env
+        for key in list(getattr(core, "_observables", {}).keys()):
+            if key.endswith("_image"):
+                core.modify_observable(key, "enabled", False)
+    except Exception:
+        pass
+
+
+def _get_watermark_font(size: int = 13):
+    for candidate in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+    ):
+        if Path(candidate).is_file():
+            try:
+                return ImageFont.truetype(candidate, size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _draw_step_watermark(agent_img: Image.Image, wrist_img: Image.Image, step: int, total_steps: int, success: bool = False):
+    """Overlay crisp corner step watermark on the dual-view replay frames."""
+    font = _get_watermark_font(13)
+    small_font = _get_watermark_font(11)
+
+    a = agent_img.convert("RGBA")
+    w = wrist_img.convert("RGBA")
+
+    # Top-left step badge on agentview
+    step_text = f"STEP {step:04d} / {total_steps:04d}" + ("  OK" if success else "")
+    draw_a = ImageDraw.Draw(a)
+    bbox = draw_a.textbbox((0, 0), step_text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    pad_x, pad_y = 7, 4
+    bg_color = (22, 118, 52, 215) if success else (12, 16, 26, 205)
+    border_color = (96, 232, 134, 240) if success else (92, 148, 255, 220)
+    draw_a.rounded_rectangle(
+        [6, 6, 6 + tw + pad_x * 2, 6 + th + pad_y * 2],
+        radius=5,
+        fill=bg_color,
+        outline=border_color,
+        width=1,
+    )
+    draw_a.text((6 + pad_x, 6 + pad_y - bbox[1]), step_text, fill=(245, 248, 255, 255), font=font)
+
+    # Subtle bottom-left view tags
+    for img_rgba, tag in ((a, "AGENTVIEW"), (w, "HANDVIEW")):
+        d = ImageDraw.Draw(img_rgba)
+        tb = d.textbbox((0, 0), tag, font=small_font)
+        lw, lh = tb[2] - tb[0], tb[3] - tb[1]
+        y0 = img_rgba.height - lh - 10
+        d.rounded_rectangle([6, y0, 6 + lw + 10, img_rgba.height - 4], radius=3, fill=(10, 14, 22, 170))
+        d.text((11, y0 + 2 - tb[1]), tag, fill=(205, 218, 240, 240), font=small_font)
+
+    return a.convert("RGB"), w.convert("RGB")
 
 
 def quat_wxyz_to_yaw(q) -> float:
@@ -46,6 +133,130 @@ def quat_wxyz_to_yaw(q) -> float:
 def yaw_to_quat_wxyz(yaw: float) -> list[float]:
     half = 0.5 * float(yaw)
     return [math.cos(half), 0.0, 0.0, math.sin(half)]
+
+
+def _quat_mul_wxyz(q1, q2) -> list[float]:
+    w1, x1, y1, z1 = float(q1[0]), float(q1[1]), float(q1[2]), float(q1[3])
+    w2, x2, y2, z2 = float(q2[0]), float(q2[1]), float(q2[2]), float(q2[3])
+    out = np.array(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        dtype=np.float64,
+    )
+    n = float(np.linalg.norm(out))
+    if n > 1e-8:
+        out /= n
+    return out.tolist()
+
+
+def _body_world_z_bounds(model, data, bid: int) -> tuple[float, float] | None:
+    """Compute tight world-Z (z_min, z_max) of all geoms attached to body `bid`."""
+    if bid < 0:
+        return None
+    z_min = float("inf")
+    z_max = float("-inf")
+    found = False
+    for gid in range(model.ngeom):
+        if int(model.geom_bodyid[gid]) != bid:
+            continue
+        gtype = int(model.geom_type[gid])
+        gpos = data.geom_xpos[gid]
+        gsize = model.geom_size[gid]
+        rmat = data.geom_xmat[gid].reshape(3, 3)
+        z_row = rmat[2, :]
+        if gtype == 7:  # mesh
+            mid = int(model.geom_dataid[gid])
+            if mid < 0:
+                continue
+            vadr = int(model.mesh_vertadr[mid])
+            vnum = int(model.mesh_vertnum[mid])
+            if vnum <= 0:
+                continue
+            wz = model.mesh_vert[vadr : vadr + vnum] @ z_row + float(gpos[2])
+            z_min = min(z_min, float(wz.min()))
+            z_max = max(z_max, float(wz.max()))
+            found = True
+        elif gtype == 6:  # box
+            hz = float(np.sum(np.abs(z_row) * gsize[:3]))
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+        elif gtype == 5:  # cylinder
+            r, hh = float(gsize[0]), float(gsize[1])
+            cos_a = abs(float(z_row[2]))
+            sin_a = math.sqrt(max(0.0, 1.0 - cos_a * cos_a))
+            hz = hh * cos_a + r * sin_a
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+        elif gtype == 3:  # capsule
+            r, hh = float(gsize[0]), float(gsize[1])
+            hz = r + hh * abs(float(z_row[2]))
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+        elif gtype == 2:  # sphere
+            r = float(gsize[0])
+            z_min = min(z_min, float(gpos[2]) - r)
+            z_max = max(z_max, float(gpos[2]) + r)
+            found = True
+        elif gtype == 4:  # ellipsoid
+            hz = float(np.linalg.norm(z_row * gsize[:3]))
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+    return (z_min, z_max) if found else None
+
+
+def _match_site_region(
+    spos: np.ndarray,
+    smat: np.ndarray,
+    ssize: np.ndarray,
+    rname: str,
+    obj_pos: np.ndarray,
+    obj_z_min: float | None,
+) -> tuple[bool, float]:
+    """Check whether an object sits on a surface site or inside a volume site without bleeding across boundaries."""
+    local = smat.T @ (obj_pos - spos)
+    site_world_half_z = float(np.sum(np.abs(smat[2, :]) * ssize[:3]))
+    is_surface = rname.endswith("top_side") or rname.endswith("cook_region") or site_world_half_z <= 0.01
+
+    if is_surface:
+        horiz_sq = 0.0
+        for k in range(3):
+            if abs(float(smat[2, k])) <= 0.7:
+                if abs(float(local[k])) > float(ssize[k]) + 0.015:
+                    return False, float("inf")
+                horiz_sq += float(local[k]) ** 2
+        surface_z = float(spos[2]) + site_world_half_z
+        if obj_z_min is not None:
+            dz = float(obj_z_min) - surface_z
+            if dz < -0.020 or dz > 0.045 or float(obj_pos[2]) < surface_z - 0.005:
+                return False, float("inf")
+            score = abs(dz) + 0.25 * math.sqrt(horiz_sq)
+        else:
+            dz = float(obj_pos[2]) - surface_z
+            if dz < -0.005 or dz > 0.12:
+                return False, float("inf")
+            score = abs(dz) + 0.25 * math.sqrt(horiz_sq)
+        return True, score
+
+    # Volume site (drawer/container/microwave/shelf interior): check true OBB with tight vertical tolerance
+    # so e.g. top_region (3cm half-height) never bleeds upward through top_side!
+    horiz_sq = 0.0
+    for k in range(3):
+        if abs(float(smat[2, k])) <= 0.7:
+            if abs(float(local[k])) > float(ssize[k]) + 0.015:
+                return False, float("inf")
+            horiz_sq += float(local[k]) ** 2
+    world_dz = float(obj_pos[2] - spos[2])
+    if world_dz < -(site_world_half_z + 0.010) or world_dz > (site_world_half_z + 0.005):
+        return False, float("inf")
+    return True, abs(world_dz) + 0.25 * math.sqrt(horiz_sq)
 
 
 def _rot_err_xyzw(target, current) -> np.ndarray:
@@ -210,18 +421,208 @@ class StudioEngine:
         self.last_obs = None
         self._tmp_bddl = Path(tempfile.gettempdir()) / "libero_scene_studio_custom.bddl"
         self._task_queue: queue.Queue = queue.Queue()
+
+        # Real-time 20Hz teleop & SSE stream state
+        self._teleop_lock = threading.Lock()
+        self._sse_clients: list[queue.Queue] = []
+        self.teleop_target_pos: np.ndarray | None = None
+        self.teleop_target_quat: np.ndarray | None = None
+        self.teleop_input: dict = {
+            "pos": [0.0, 0.0, 0.0],
+            "rot": [0.0, 0.0, 0.0],
+            "shift": False,
+            "gripper": -1.0,
+            "wait": False,
+            "cam_size": 256,
+            "driver_mode": False,
+            "updated_at": 0.0,
+        }
+        self.teleop_gripper_remaining = 0
+        self.teleop_settle_remaining = 0
+        self.teleop_was_moving = False
+        self.teleop_is_running = False
+        self.teleop_cam_tick = 0
+        self._next_tick_at = 0.0
+
+        # Episode trace, pause-checkpoint undo/redo stacks & per-target attainment tracking
+        self.play_epoch = 0
+        self.play_trace: list[dict] = []
+        self.play_undo_stack: list[dict] = []
+        self.play_redo_stack: list[dict] = []
+        self.play_goal_since: list[int | None] = []
+        self.play_all_success_step: int | None = None
+        self.play_cached_goal_status: dict | None = None
+        self.play_started_wall = 0.0
+
         self._worker = threading.Thread(target=self._loop, daemon=True)
         self._worker.start()
 
+    def _wake_worker(self):
+        self._task_queue.put(None)
+
+    def register_sse_client(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=4)
+        with self._teleop_lock:
+            self._sse_clients.append(q)
+        return q
+
+    def unregister_sse_client(self, q: queue.Queue):
+        with self._teleop_lock:
+            if q in self._sse_clients:
+                self._sse_clients.remove(q)
+
+    def _flush_sse_queues(self):
+        with self._teleop_lock:
+            clients = list(self._sse_clients)
+        for q in clients:
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+    def _broadcast_sse(self, payload: dict):
+        data_str = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        with self._teleop_lock:
+            clients = list(self._sse_clients)
+        for q in clients:
+            try:
+                q.put_nowait(data_str)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(data_str)
+                except queue.Full:
+                    pass
+
+    def update_teleop_input(self, data: dict) -> dict:
+        pos_raw = data.get("pos") or [0.0, 0.0, 0.0]
+        rot_raw = data.get("rot") or [0.0, 0.0, 0.0]
+        pos = [float(max(-1.0, min(1.0, v))) for v in pos_raw[:3]]
+        rot = [float(max(-1.0, min(1.0, v))) for v in rot_raw[:3]]
+        while len(pos) < 3:
+            pos.append(0.0)
+        while len(rot) < 3:
+            rot.append(0.0)
+        new_gripper = 1.0 if float(data.get("gripper", -1.0)) > 0.0 else -1.0
+        req_epoch = data.get("epoch")
+        now = time.monotonic()
+        with self._teleop_lock:
+            if req_epoch is not None and int(req_epoch) < self.play_epoch:
+                return {"ok": True, "stale": True, "play_epoch": self.play_epoch}
+            prev_gripper = self.teleop_input["gripper"]
+            self.teleop_input["pos"] = pos
+            self.teleop_input["rot"] = rot
+            self.teleop_input["shift"] = bool(data.get("shift", False))
+            self.teleop_input["gripper"] = new_gripper
+            self.teleop_input["wait"] = bool(data.get("wait", False))
+            if "cam_size" in data:
+                self.teleop_input["cam_size"] = max(128, min(int(data["cam_size"]), 512))
+            if "driver_mode" in data:
+                self.teleop_input["driver_mode"] = bool(data["driver_mode"])
+            self.teleop_input["updated_at"] = now
+            if new_gripper != prev_gripper and self.play_mode:
+                self.teleop_gripper_remaining = TELEOP_GRIPPER_STEPS
+        self._wake_worker()
+        return {"ok": True, "play_epoch": self.play_epoch}
+
+    def _clear_teleop_input(self):
+        with self._teleop_lock:
+            self.teleop_input["pos"] = [0.0, 0.0, 0.0]
+            self.teleop_input["rot"] = [0.0, 0.0, 0.0]
+            self.teleop_input["shift"] = False
+            self.teleop_input["gripper"] = -1.0
+            self.teleop_input["wait"] = False
+            self.teleop_input["updated_at"] = 0.0
+            self.teleop_gripper_remaining = 0
+        self.teleop_settle_remaining = 0
+        self.teleop_was_moving = False
+        self.teleop_is_running = False
+        self.teleop_cam_tick = 0
+
+    def _snapshot_teleop_input(self) -> tuple[dict, int]:
+        now = time.monotonic()
+        with self._teleop_lock:
+            inp = dict(self.teleop_input)
+            inp["pos"] = list(inp["pos"])
+            inp["rot"] = list(inp["rot"])
+            grip_rem = self.teleop_gripper_remaining
+        if inp["updated_at"] <= 0.0 or (now - inp["updated_at"]) > TELEOP_DEADMAN_SEC:
+            inp["pos"] = [0.0, 0.0, 0.0]
+            inp["rot"] = [0.0, 0.0, 0.0]
+            inp["wait"] = False
+        return inp, grip_rem
+
+    def _consume_gripper_step(self) -> int:
+        with self._teleop_lock:
+            if self.teleop_gripper_remaining > 0:
+                self.teleop_gripper_remaining -= 1
+            return self.teleop_gripper_remaining
+
+    def _execute_task(self, item):
+        if item is None:
+            return
+        fn, args, kwargs, reply_q = item
+        try:
+            res = fn(*args, **kwargs)
+            reply_q.put((True, res))
+        except BaseException as exc:
+            traceback.print_exc()
+            reply_q.put((False, str(exc)))
+
     def _loop(self):
         while True:
-            fn, args, kwargs, reply_q = self._task_queue.get()
-            try:
-                res = fn(*args, **kwargs)
-                reply_q.put((True, res))
-            except BaseException as exc:
-                traceback.print_exc()
-                reply_q.put((False, str(exc)))
+            # Always prioritize pending RPC commands before advancing teleop ticks
+            while True:
+                try:
+                    item = self._task_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._execute_task(item)
+
+            if self.play_mode and self.env is not None:
+                inp, grip_rem = self._snapshot_teleop_input()
+                has_motion = any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"])
+                has_wait = bool(inp["wait"])
+                active = has_motion or has_wait or grip_rem > 0 or self.teleop_settle_remaining > 0
+
+                if active:
+                    now = time.monotonic()
+                    if not self.teleop_is_running:
+                        self.teleop_is_running = True
+                        self._next_tick_at = now
+                    wait_s = self._next_tick_at - now
+                    if wait_s > 0.001:
+                        try:
+                            item = self._task_queue.get(timeout=wait_s)
+                            self._execute_task(item)
+                            continue
+                        except queue.Empty:
+                            pass
+                    try:
+                        self._teleop_tick_once()
+                    except BaseException:
+                        traceback.print_exc()
+                        self.teleop_settle_remaining = 0
+                        with self._teleop_lock:
+                            self.teleop_gripper_remaining = 0
+                        self.teleop_is_running = False
+                    self._next_tick_at = max(time.monotonic(), self._next_tick_at + TELEOP_DT)
+                    continue
+                elif self.teleop_is_running:
+                    self.teleop_is_running = False
+                    self.teleop_was_moving = False
+                    try:
+                        self._teleop_broadcast_paused(inp)
+                    except BaseException:
+                        traceback.print_exc()
+
+            # Idle / paused (input-gated): sleep until next RPC or keyboard input
+            item = self._task_queue.get()
+            self._execute_task(item)
 
     def call(self, fn, *args, **kwargs):
         reply_q: queue.Queue = queue.Queue(maxsize=1)
@@ -234,6 +635,13 @@ class StudioEngine:
     def _close_env(self):
         self.play_mode = False
         self.play_snapshot = None
+        self._clear_teleop_input()
+        self.play_trace = []
+        self.play_undo_stack = []
+        self.play_redo_stack = []
+        self.play_goal_since = []
+        self.play_all_success_step = None
+        self.play_cached_goal_status = None
         if self.env is not None:
             try:
                 self.env.close()
@@ -241,6 +649,357 @@ class StudioEngine:
                 pass
             self.env = None
             self.last_obs = None
+
+    def _is_scene_settled(self) -> bool:
+        """Check whether free-joint objects and EEF are physically calm enough to pause stepping."""
+        if self.env is None or self.last_obs is None:
+            return True
+        m = self.env.sim.model
+        d = self.env.sim.data
+        max_obj_vel = 0.0
+        for j in range(m.njnt):
+            if int(m.jnt_type[j]) == 0:  # free joint (movable scene object)
+                vadr = int(m.jnt_dofadr[j])
+                lin_v = float(np.linalg.norm(d.qvel[vadr : vadr + 3]))
+                ang_v = float(np.linalg.norm(d.qvel[vadr + 3 : vadr + 6]))
+                max_obj_vel = max(max_obj_vel, lin_v, ang_v * 0.1)
+        if max_obj_vel > 0.018:
+            return False
+        if self.teleop_target_pos is not None:
+            cur_pos = np.asarray(self.last_obs["robot0_eef_pos"], dtype=np.float64)
+            if float(np.linalg.norm(self.teleop_target_pos - cur_pos)) > 0.005:
+                return False
+        if self.teleop_target_quat is not None:
+            cur_quat = np.asarray(self.last_obs["robot0_eef_quat"], dtype=np.float64)
+            if float(np.linalg.norm(_rot_err_xyzw(self.teleop_target_quat, cur_quat))) > 0.035:
+                return False
+        return True
+
+    def _capture_full_sim_snapshot(self) -> dict:
+        """Capture bitwise-exact full MuJoCo MjData copy (~195 KB) + OSC controller + gripper + Observable clock."""
+        mj_data = copy.copy(self.env.sim.data._data)
+
+        r = self.env.env.robots[0]
+        c = r.controller
+        obs_state = {}
+        for k, ob in getattr(self.env.env, "_observables", {}).items():
+            if not ob.is_enabled():
+                continue
+            val = ob._current_observed_value
+            obs_state[k] = (
+                float(ob._time_since_last_sample),
+                bool(ob._sampled),
+                float(ob._current_delay),
+                val.copy() if isinstance(val, np.ndarray) else copy.deepcopy(val),
+            )
+        ctrl_state = {}
+        for k, v in vars(c).items():
+            if k == "sim":
+                continue
+            ctrl_state[k] = v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)
+        g_act = getattr(r.gripper, "current_action", None)
+        proprio = {}
+        if self.last_obs is not None:
+            for k in ("robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "robot0_joint_pos"):
+                if k in self.last_obs:
+                    v = self.last_obs[k]
+                    proprio[k] = v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)
+        return {
+            "mj_data": mj_data,
+            "gripper_action": g_act.copy() if isinstance(g_act, np.ndarray) else copy.deepcopy(g_act),
+            "ctrl_state": ctrl_state,
+            "env_timestep": int(self.env.env.timestep),
+            "env_cur_time": float(self.env.env.cur_time),
+            "obs_state": obs_state,
+            "proprio": proprio,
+        }
+
+    def _restore_full_sim_snapshot(self, snap: dict) -> dict:
+        """Bitwise-exact restore via native MuJoCo MjData copy (preserves all kinematics, cameras, qM, qfrc_bias, contacts & warmstart)."""
+        self.env.sim.data._data = copy.copy(snap["mj_data"])
+
+        r = self.env.env.robots[0]
+        c = r.controller
+        if snap["gripper_action"] is not None:
+            ga = snap["gripper_action"]
+            r.gripper.current_action = ga.copy() if isinstance(ga, np.ndarray) else copy.deepcopy(ga)
+        for k, v in snap["ctrl_state"].items():
+            setattr(c, k, v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v))
+        self.env.env.timestep = snap["env_timestep"]
+        self.env.env.cur_time = snap["env_cur_time"]
+        for k, (ts, samp, dly, val) in snap["obs_state"].items():
+            ob = self.env.env._observables.get(k)
+            if ob is not None:
+                ob._time_since_last_sample = ts
+                ob._sampled = samp
+                ob._current_delay = dly
+                ob._current_observed_value = val.copy() if isinstance(val, np.ndarray) else copy.deepcopy(val)
+        if snap["proprio"]:
+            return {k: (v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)) for k, v in snap["proprio"].items()}
+        return self.env.env._get_observations()
+
+    def _current_play_goal_status(self) -> dict:
+        if self.play_cached_goal_status is not None:
+            goal_status = copy.deepcopy(self.play_cached_goal_status)
+        else:
+            goal_status = self._eval_goals()
+        for idx, g in enumerate(goal_status.get("goals") or []):
+            if idx < len(self.play_goal_since):
+                g["attainment_step"] = self.play_goal_since[idx]
+        goal_status["all_attainment_step"] = self.play_all_success_step
+        return goal_status
+
+    def _capture_play_checkpoint(self) -> dict:
+        with self._teleop_lock:
+            g = float(self.teleop_input["gripper"])
+        return {
+            "full_snap": self._capture_full_sim_snapshot(),
+            "step_count": int(self.step_count),
+            "gripper": g,
+            "play_goal_since": list(self.play_goal_since),
+            "play_all_success_step": self.play_all_success_step,
+            "goal_status": self._current_play_goal_status(),
+        }
+
+    def _push_play_checkpoint_if_changed(self):
+        if self.env is None or not self.play_mode:
+            return
+        if not self.play_undo_stack or self.step_count > self.play_undo_stack[-1]["step_count"]:
+            self.play_undo_stack.append(self._capture_play_checkpoint())
+            if len(self.play_undo_stack) > TELEOP_MAX_UNDO + 1:
+                # Keep checkpoint 0 (initial state) and drop oldest intermediate checkpoint
+                self.play_undo_stack.pop(1)
+
+    def _play_history_summary(self) -> dict:
+        undo_count = max(0, len(self.play_undo_stack) - 1)
+        if self.play_undo_stack and self.step_count > self.play_undo_stack[-1]["step_count"]:
+            undo_count += 1
+        return {
+            "undo_count": undo_count,
+            "redo_count": len(self.play_redo_stack),
+        }
+
+    def _reset_play_tracking(self):
+        n_goals = len(self.env.env.parsed_problem.get("goal_state", [])) if self.env is not None else 0
+        self.play_trace = []
+        self.play_undo_stack = []
+        self.play_redo_stack = []
+        self.play_goal_since = [None] * n_goals
+        self.play_all_success_step = None
+        self.play_cached_goal_status = None
+        self.play_started_wall = time.monotonic()
+        self.step_count = 0
+        if self.last_obs is not None:
+            self.teleop_target_pos = np.asarray(self.last_obs["robot0_eef_pos"], dtype=np.float64).copy()
+            self.teleop_target_quat = np.asarray(self.last_obs["robot0_eef_quat"], dtype=np.float64).copy()
+        if self.env is not None:
+            self.play_undo_stack.append(self._capture_play_checkpoint())
+
+    def _update_goal_tracking(self, goal_status: dict) -> dict:
+        goals = goal_status.get("goals") or []
+        if len(self.play_goal_since) != len(goals):
+            self.play_goal_since = [None] * len(goals)
+        for idx, g in enumerate(goals):
+            if not g["satisfied"]:
+                self.play_goal_since[idx] = None
+            elif self.play_goal_since[idx] is None:
+                self.play_goal_since[idx] = self.step_count
+            g["attainment_step"] = self.play_goal_since[idx]
+        if goal_status.get("has_goals") and goal_status.get("success"):
+            if self.play_all_success_step is None:
+                self.play_all_success_step = self.step_count
+        else:
+            self.play_all_success_step = None
+        goal_status["all_attainment_step"] = self.play_all_success_step
+        return goal_status
+
+    def _play_stats_summary(self) -> dict:
+        shared_ref = (
+            int(self.play_all_success_step)
+            if self.play_all_success_step is not None and self.play_all_success_step > 0
+            else int(self.step_count)
+        )
+        if shared_ref > 0:
+            count = len(self.play_goal_since) if self.play_goal_since else 1
+            ref_rec = [shared_ref] * count
+        else:
+            ref_rec = []
+        return {
+            "total_steps": int(self.step_count),
+            "active_sim_seconds": round(self.step_count * TELEOP_DT, 2),
+            "all_goals_satisfied": bool(self.play_all_success_step is not None),
+            "all_goals_attainment_step": self.play_all_success_step,
+            "per_target_attainment_steps": list(self.play_goal_since),
+            "recommended_reference_steps": ref_rec,
+        }
+
+    def _teleop_broadcast_paused(self, inp: dict):
+        if self.env is None or not self.play_mode:
+            return
+        self._push_play_checkpoint_if_changed()
+        cam_size = 128 if inp.get("driver_mode") else int(inp.get("cam_size", 256))
+        goal_status = self._current_play_goal_status()
+        frame = {
+            "type": "tick",
+            "play_mode": True,
+            "play_epoch": self.play_epoch,
+            "teleop_state": "paused",
+            "step_count": self.step_count,
+            "bodies": self._build_body_poses(),
+            "goal_status": goal_status,
+            "play_stats": self._play_stats_summary(),
+            "play_history": self._play_history_summary(),
+            "cameras": self._render_cameras(size=cam_size, shadows=False),
+        }
+        if self.last_obs is not None:
+            frame["robot"] = {
+                "eef_pos": [round(float(v), 4) for v in self.last_obs["robot0_eef_pos"]],
+                "gripper_qpos": [round(float(v), 4) for v in self.last_obs["robot0_gripper_qpos"]],
+            }
+        self._broadcast_sse(frame)
+
+    def _teleop_tick_once(self):
+        if self.env is None or not self.play_mode:
+            return
+        loop_t0 = time.perf_counter()
+        inp, grip_rem = self._snapshot_teleop_input()
+        has_motion = any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"])
+        has_wait = bool(inp["wait"])
+
+        # Auto-settle tail early exit: if no input and scene is already calm, stop without burning extra steps
+        if not has_motion and not has_wait and grip_rem <= 0 and self.teleop_settle_remaining > 0:
+            if not self.teleop_was_moving and self._is_scene_settled():
+                self.teleop_settle_remaining = 0
+                return
+
+        if self.last_obs is None:
+            self.last_obs = self.env.env._get_observations()
+        cur_pos = np.asarray(self.last_obs["robot0_eef_pos"], dtype=np.float64)
+        cur_quat = np.asarray(self.last_obs["robot0_eef_quat"], dtype=np.float64)
+        cur_grip = np.asarray(self.last_obs["robot0_gripper_qpos"], dtype=np.float64)
+
+        if self.teleop_target_pos is None or self.teleop_target_quat is None:
+            self.teleop_target_pos = cur_pos.copy()
+            self.teleop_target_quat = cur_quat.copy()
+
+        # Closed-loop persistent virtual setpoint using ONLY public eef_pos & eef_quat
+        if has_motion:
+            scale = TELEOP_SHIFT_SCALE if inp["shift"] else 1.0
+            self.teleop_target_pos = self.teleop_target_pos + np.asarray(inp["pos"], dtype=np.float64) * (TELEOP_V_MAX * scale * TELEOP_DT)
+            dq = _axis_angle_to_quat_xyzw(np.asarray(inp["rot"], dtype=np.float64) * (TELEOP_W_MAX * scale * TELEOP_DT))
+            self.teleop_target_quat = _quat_mul_xyzw(dq, self.teleop_target_quat)
+            self.teleop_target_quat /= max(float(np.linalg.norm(self.teleop_target_quat)), 1e-8)
+
+            # Anti-windup clamp against contact/workspace limits (scaled with Shift for instant deceleration)
+            max_lead_pos = TELEOP_MAX_LEAD_POS * scale
+            max_lead_rot = TELEOP_MAX_LEAD_ROT * scale
+            diff = self.teleop_target_pos - cur_pos
+            d_norm = float(np.linalg.norm(diff))
+            if d_norm > max_lead_pos:
+                self.teleop_target_pos = cur_pos + diff * (max_lead_pos / d_norm)
+            r_lead = _rot_err_xyzw(self.teleop_target_quat, cur_quat)
+            r_norm = float(np.linalg.norm(r_lead))
+            if r_norm > max_lead_rot:
+                dq_clamped = _axis_angle_to_quat_xyzw(r_lead * (max_lead_rot / r_norm))
+                self.teleop_target_quat = _quat_mul_xyzw(dq_clamped, cur_quat)
+                self.teleop_target_quat /= max(float(np.linalg.norm(self.teleop_target_quat)), 1e-8)
+
+            self.teleop_was_moving = True
+            self.teleop_settle_remaining = TELEOP_SETTLE_MAX_STEPS
+            teleop_state = "moving"
+        else:
+            if self.teleop_was_moving:
+                # Crisp brake: lock setpoint to current EEF pose when keys are released
+                self.teleop_target_pos = cur_pos.copy()
+                self.teleop_target_quat = cur_quat.copy()
+                self.teleop_was_moving = False
+            if grip_rem > 0:
+                rem_after = self._consume_gripper_step()
+                if rem_after == 0:
+                    self.teleop_settle_remaining = TELEOP_SETTLE_MAX_STEPS
+                teleop_state = "gripper"
+            elif has_wait:
+                teleop_state = "wait"
+            else:
+                self.teleop_settle_remaining = max(0, self.teleop_settle_remaining - 1)
+                teleop_state = "settling"
+
+        p_err = self.teleop_target_pos - cur_pos
+        r_err = _rot_err_xyzw(self.teleop_target_quat, cur_quat)
+        cmd = [
+            float(np.clip(p_err[0] / TELEOP_KP_POS, -1.0, 1.0)),
+            float(np.clip(p_err[1] / TELEOP_KP_POS, -1.0, 1.0)),
+            float(np.clip(p_err[2] / TELEOP_KP_POS, -1.0, 1.0)),
+            float(np.clip(r_err[0] / TELEOP_KP_ROT, -1.0, 1.0)),
+            float(np.clip(r_err[1] / TELEOP_KP_ROT, -1.0, 1.0)),
+            float(np.clip(r_err[2] / TELEOP_KP_ROT, -1.0, 1.0)),
+            float(inp["gripper"]),
+        ]
+
+        sim_t0 = time.perf_counter()
+        obs, _, _, _ = self.env.step(cmd)
+        sim_ms = (time.perf_counter() - sim_t0) * 1000.0
+        self.last_obs = obs
+        self.step_count += 1
+        self.play_cached_goal_status = None
+        if self.play_redo_stack:
+            self.play_redo_stack.clear()
+
+        goal_status = self._update_goal_tracking(self._eval_goals())
+        step_rec = {
+            "step": int(self.step_count),
+            "action": cmd,
+            "valid": True,
+            "success": bool(goal_status.get("success", False)),
+            "frame_before": int(self.step_count - 1),
+            "frame_after": int(self.step_count),
+            "targets": [
+                {
+                    "target": idx + 1,
+                    "predicate": g["predicate"],
+                    "args": g["args"],
+                    "completed": bool(g["satisfied"]),
+                    "attainment_step": g.get("attainment_step"),
+                }
+                for idx, g in enumerate(goal_status.get("goals") or [])
+            ],
+            "eef_position_before": [float(v) for v in cur_pos],
+            "eef_quaternion_before": [float(v) for v in cur_quat],
+            "gripper_position_before": [float(v) for v in cur_grip],
+            "eef_position": [float(v) for v in obs["robot0_eef_pos"]],
+            "eef_quaternion": [float(v) for v in obs["robot0_eef_quat"]],
+            "gripper_position": [float(v) for v in obs["robot0_gripper_qpos"]],
+            "policy_ms": 0.0,
+            "simulation_ms": round(sim_ms, 3),
+            "controller_ms": round(max(0.0, (time.perf_counter() - loop_t0) * 1000.0 - sim_ms), 3),
+        }
+        self.play_trace.append(step_rec)
+
+        self.teleop_cam_tick += 1
+        driver_mode = bool(inp.get("driver_mode", False))
+        cam_size = 128 if driver_mode else int(inp.get("cam_size", 256))
+        want_cam = driver_mode or (self.teleop_cam_tick % TELEOP_CAM_STRIDE_3D == 0)
+        cameras = self._render_cameras(size=cam_size, shadows=False) if want_cam else None
+
+        frame = {
+            "type": "tick",
+            "play_mode": True,
+            "play_epoch": self.play_epoch,
+            "teleop_state": teleop_state,
+            "step_count": self.step_count,
+            "bodies": self._build_body_poses(),
+            "robot": {
+                "eef_pos": [round(float(v), 4) for v in obs["robot0_eef_pos"]],
+                "gripper_qpos": [round(float(v), 4) for v in obs["robot0_gripper_qpos"]],
+            },
+            "goal_status": goal_status,
+            "play_stats": self._play_stats_summary(),
+            "play_history": self._play_history_summary(),
+            "sim_ms": round(sim_ms, 1),
+        }
+        if cameras is not None:
+            frame["cameras"] = cameras
+        self._broadcast_sse(frame)
 
     def _configure_renderer(self, shadows: bool = False, size: int = 512):
         # Match official libero_runner.py: keep XML light_castshadow intact and disable
@@ -290,10 +1049,18 @@ class StudioEngine:
                     changed = True
         return result
 
-    def _detect_containing_region(self, obj_name: str, obj_pos: np.ndarray) -> str | None:
-        """Detect if a free-joint object currently sits inside a known container/drawer site."""
+    def _detect_containing_region(self, obj_name: str, obj_pos: np.ndarray, obj_bid: int = -1) -> str | None:
+        """Detect if a free-joint object currently sits on a surface site or inside a container/drawer site."""
         m = self.env.sim.model
         d = self.env.sim.data
+        core = getattr(self.env, "env", None)
+        obj_states = getattr(core, "object_states_dict", None) if core is not None else None
+        z_bounds = _body_world_z_bounds(m, d, obj_bid) if obj_bid >= 0 else None
+        obj_z_min = z_bounds[0] if z_bounds is not None else None
+
+        best_site: str | None = None
+        best_key: tuple[int, float] | None = None
+
         spec_items = (self.current_spec or {}).get("items", [])
         for it in spec_items:
             if it["name"] == obj_name:
@@ -309,14 +1076,26 @@ class StudioEngine:
                 spos = d.site_xpos[sid]
                 smat = d.site_xmat[sid].reshape(3, 3)
                 ssize = m.site_size[sid]
-                local = smat.T @ (obj_pos - spos)
-                # Drawer/container sites are boxes in local site frame; add gentle margin
-                hx = max(float(ssize[0]), 0.06) + 0.03
-                hy = max(float(ssize[1]), 0.06) + 0.03
-                hz = max(float(ssize[2]), 0.04) + 0.04
-                if abs(local[0]) <= hx and abs(local[1]) <= hy and abs(local[2]) <= hz:
-                    return full_site
-        return None
+
+                # Prefer exact native LIBERO predicate match when available
+                pred_hit = False
+                if obj_states is not None and obj_name in obj_states and full_site in obj_states:
+                    is_surface = rname.endswith("top_side") or rname.endswith("cook_region")
+                    pred_name = "on" if is_surface else "in"
+                    try:
+                        pred_hit = bool(core._eval_predicate([pred_name, obj_name, full_site]))
+                    except Exception:
+                        pred_hit = False
+
+                geom_hit, score = _match_site_region(spos, smat, ssize, rname, obj_pos, obj_z_min)
+                if pred_hit or geom_hit:
+                    # Rank native predicate matches ahead of geometry-only (hovering) matches
+                    rank_score = score if math.isfinite(score) else float(np.linalg.norm(obj_pos - spos))
+                    key = (0 if pred_hit else 1, rank_score)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_site = full_site
+        return best_site
 
     def _find_objects_carried_by_bodies(self, carrier_body_ids: set[int]) -> list[tuple[str, int, int]]:
         """Find free-joint objects resting inside sites of or contacting any body in carrier_body_ids."""
@@ -329,7 +1108,7 @@ class StudioEngine:
             if int(m.site_bodyid[s]) in carrier_body_ids:
                 sname = m.site_id2name(s) or ""
                 if not sname.endswith("default_site"):
-                    carrier_sites.append(s)
+                    carrier_sites.append((s, sname))
         # Collect bodies in direct MuJoCo contact with carrier_body_ids
         contact_bodies = set()
         for ci in range(int(d.ncon)):
@@ -358,16 +1137,15 @@ class StudioEngine:
                 continue
             pos = d.body_xpos[bid]
             hit = bid in contact_bodies
-            if not hit:
-                for sid in carrier_sites:
+            if not hit and carrier_sites:
+                zb = _body_world_z_bounds(m, d, bid)
+                obj_z_min = zb[0] if zb is not None else None
+                for sid, sname in carrier_sites:
                     spos = d.site_xpos[sid]
                     smat = d.site_xmat[sid].reshape(3, 3)
                     ssize = m.site_size[sid]
-                    local = smat.T @ (pos - spos)
-                    hx = max(float(ssize[0]), 0.06) + 0.04
-                    hy = max(float(ssize[1]), 0.06) + 0.04
-                    hz = max(float(ssize[2]), 0.04) + 0.05
-                    if abs(local[0]) <= hx and abs(local[1]) <= hy and abs(local[2]) <= hz:
+                    matched, _ = _match_site_region(spos, smat, ssize, sname, pos, obj_z_min)
+                    if matched:
                         hit = True
                         break
             if hit:
@@ -415,7 +1193,7 @@ class StudioEngine:
                 yaw = quat_wxyz_to_yaw(quat)
                 quat_out = [round(float(v), 5) for v in quat]
                 if qadr >= 0:
-                    inside_region = self._detect_containing_region(name, pos)
+                    inside_region = self._detect_containing_region(name, pos, obj_bid=bid)
             result.append({
                 "name": name,
                 "type": item["type"],
@@ -478,17 +1256,17 @@ class StudioEngine:
         all_ok = all(d["satisfied"] for d in details)
         return {"has_goals": True, "success": bool(all_ok and native_ok), "goals": details}
 
-    def _render_cameras(self, size: int = 256, extra_cam: str | None = None, shadows: bool = True) -> dict:
+    def _render_cameras(self, size: int = 256, extra_cam: str | None = None, shadows: bool = False) -> dict:
         size = max(128, min(int(size), 512))
-        self._configure_renderer(shadows=shadows, size=max(size, 256))
+        self._configure_renderer(shadows=False, size=size)
         cams = {}
-        quality = 90 if size <= 128 else 88
+        quality = 88 if size <= 128 else 86
         for cname in ("agentview", "robot0_eye_in_hand"):
             arr = self.env.sim.render(width=size, height=size, camera_name=cname, depth=False)
             cams[cname] = _encode_jpeg(arr, quality=quality)
         if extra_cam:
             hd_size = min(max(size, 512), 768)
-            self._configure_renderer(shadows=shadows, size=hd_size)
+            self._configure_renderer(shadows=False, size=hd_size)
             arr = self.env.sim.render(width=hd_size, height=hd_size, camera_name=extra_cam, depth=False)
             cams["hd"] = _encode_jpeg(arr, quality=92)
         return cams
@@ -611,9 +1389,11 @@ class StudioEngine:
 
     def _state_payload(self, include_geometry: bool = False, cam_size: int = 256, extra_cam: str | None = None, shadows: bool = True) -> dict:
         arena = ARENA_BY_ID.get((self.current_spec or {}).get("arena_id", "tabletop"), ARENA_BY_ID["tabletop"])
+        goal_status = self._current_play_goal_status() if self.play_mode else self._eval_goals()
         payload = {
             "mode": self.mode,
             "play_mode": self.play_mode,
+            "play_epoch": self.play_epoch,
             "meta": self.current_meta,
             "spec": self.current_spec,
             "arena": arena,
@@ -622,8 +1402,10 @@ class StudioEngine:
             "bodies": self._build_body_poses(),
             "items": self._extract_items_runtime(),
             "joints": self._extract_articulated_joints(),
-            "goal_status": self._eval_goals(),
-            "cameras": self._render_cameras(size=cam_size, extra_cam=extra_cam, shadows=shadows),
+            "goal_status": goal_status,
+            "play_stats": self._play_stats_summary(),
+            "play_history": self._play_history_summary(),
+            "cameras": self._render_cameras(size=cam_size, extra_cam=extra_cam, shadows=False),
             "bddl_preview": self.current_bddl_text,
         }
         if self.last_obs is not None:
@@ -663,6 +1445,7 @@ class StudioEngine:
         )
         env.seed(scene.get("seed", 42))
         env.reset()
+        _disable_camera_observables(env)
 
         states_file = Path(get_libero_path("init_states")) / task.problem_folder / task.init_states_file
         states = torch.load(states_file, map_location="cpu", weights_only=False)
@@ -710,6 +1493,7 @@ class StudioEngine:
         )
         env.seed(int(spec.get("seed", 101)))
         obs = env.reset()
+        _disable_camera_observables(env)
 
         # Apply exact XY/Z/Yaw (and full quaternion when saved) to both free-joint objects and static fixtures
         m = env.sim.model
@@ -728,8 +1512,9 @@ class StudioEngine:
                         d.qpos[qadr + 2] = float(item["z"])
                     if isinstance(item.get("quat"), list) and len(item["quat"]) == 4:
                         d.qpos[qadr + 3 : qadr + 7] = [float(v) for v in item["quat"]]
-                    else:
-                        d.qpos[qadr + 3 : qadr + 7] = yaw_to_quat_wxyz(float(item.get("yaw", 0.0)))
+                    # Note: when no saved `quat` is present (e.g. newly added object), preserve
+                    # env.reset()'s native upright + yaw-rotated quaternion instead of overwriting
+                    # with pure-Z yaw (which would tip HOPE cans/bottles sideways).
                     free_found = True
                     break
             if not free_found and int(m.body_parentid[bid]) == 0:
@@ -835,10 +1620,12 @@ class StudioEngine:
                     c_old = d.qpos[c_qadr : c_qadr + 3].copy()
                     c_new = new_pos + rot_delta @ (c_old - old_pos)
                     d.qpos[c_qadr : c_qadr + 3] = c_new
-                    # Rotate object yaw by same delta yaw
-                    old_yaw = quat_wxyz_to_yaw(d.qpos[c_qadr + 3 : c_qadr + 7])
+                    # Rotate carried object around world Z while preserving its upright/roll/pitch tilt
                     dyaw = math.atan2(rot_delta[1, 0], rot_delta[0, 0])
-                    d.qpos[c_qadr + 3 : c_qadr + 7] = yaw_to_quat_wxyz(old_yaw + dyaw)
+                    d.qpos[c_qadr + 3 : c_qadr + 7] = _quat_mul_wxyz(
+                        yaw_to_quat_wxyz(dyaw),
+                        d.qpos[c_qadr + 3 : c_qadr + 7],
+                    )
                     d.qvel[c_dof : c_dof + 6] = 0.0
                 if carried:
                     self.env.sim.forward()
@@ -927,6 +1714,13 @@ class StudioEngine:
         if qadr < 0:
             raise ValueError("只能将可抓取物体 (Object) 放入抽屉或容器")
 
+        # Measure object vertical extent in its CURRENT orientation so we preserve upright pose
+        # and avoid clipping into the target surface/floor.
+        obj_bounds = _body_world_z_bounds(m, d, bid)
+        cur_z = float(d.body_xpos[bid][2])
+        z_bottom_off = max(0.0, cur_z - obj_bounds[0]) if obj_bounds is not None else 0.04
+        z_top_off = max(0.0, obj_bounds[1] - cur_z) if obj_bounds is not None else 0.04
+
         # Resolve target site (or target body if placing directly on an object like plate_1)
         try:
             sid = m.site_name2id(target_site)
@@ -935,16 +1729,38 @@ class StudioEngine:
         if sid >= 0:
             spos = d.site_xpos[sid].copy()
             smat = d.site_xmat[sid].reshape(3, 3)
-            site_yaw = math.atan2(float(smat[1, 0]), float(smat[0, 0]))
-            z_off = 0.04 if target_site.endswith("top_side") else 0.008
-            d.qpos[qadr : qadr + 3] = [float(spos[0]), float(spos[1]), float(spos[2]) + z_off]
-            d.qpos[qadr + 3 : qadr + 7] = yaw_to_quat_wxyz(site_yaw)
+            ssize = m.site_size[sid]
+            site_world_half_z = float(np.sum(np.abs(smat[2, :]) * ssize[:3]))
+            is_surface = (
+                target_site.endswith("top_side")
+                or target_site.endswith("cook_region")
+                or site_world_half_z <= 0.01
+            )
+            if is_surface:
+                surface_z = float(spos[2]) + site_world_half_z
+                z_place = surface_z + z_bottom_off + 0.006
+            else:
+                floor_z = float(spos[2]) - site_world_half_z
+                ceil_z = float(spos[2]) + site_world_half_z
+                z_place = floor_z + z_bottom_off + 0.006
+                obj_height = z_bottom_off + z_top_off
+                site_height = ceil_z - floor_z
+                if obj_height < site_height and (z_place + z_top_off) > ceil_z - 0.002:
+                    z_place = ceil_z - z_top_off - 0.002
+            d.qpos[qadr : qadr + 3] = [float(spos[0]), float(spos[1]), float(z_place)]
+            # Preserve existing object orientation (do NOT overwrite with pure-Z yaw, which tips
+            # upright LIBERO/HOPE objects like alphabet_soup, milk, ketchup sideways).
         else:
             tbid = _find_item_body_id(m, target_site)
             if tbid < 0:
                 raise ValueError(f"Unknown target region or item: {target_site}")
             tpos = d.body_xpos[tbid].copy()
-            d.qpos[qadr : qadr + 3] = [float(tpos[0]), float(tpos[1]), float(tpos[2]) + 0.05]
+            t_bounds = _body_world_z_bounds(m, d, tbid)
+            if t_bounds is not None:
+                z_place = float(t_bounds[1]) + z_bottom_off + 0.008
+            else:
+                z_place = float(tpos[2]) + max(0.05, z_bottom_off + 0.01)
+            d.qpos[qadr : qadr + 3] = [float(tpos[0]), float(tpos[1]), float(z_place)]
         d.qvel[dofadr : dofadr + 6] = 0.0
         self.env.sim.forward()
         for _ in range(max(5, min(int(settle_steps), 60))):
@@ -1067,6 +1883,7 @@ class StudioEngine:
         try:
             preview_env.seed(42)
             preview_env.reset()
+            _disable_camera_observables(preview_env)
             for _ in range(15):
                 preview_env.step([0, 0, 0, 0, 0, 0, -1])
             renderer = preview_env.sim._render_context_offscreen
@@ -1089,32 +1906,316 @@ class StudioEngine:
         finally:
             preview_env.close()
 
+    def _restore_env_to_snapshot(self, snapshot: np.ndarray):
+        # Preserve any live-edited static fixture poses & goal_state across env.reset()
+        saved_body_pos = self.env.sim.model.body_pos.copy()
+        saved_body_quat = self.env.sim.model.body_quat.copy()
+        saved_goals = list(self.env.env.parsed_problem.get("goal_state", []))
+        self.env.reset()
+        _disable_camera_observables(self.env)
+        if self.env.sim.model.body_pos.shape == saved_body_pos.shape:
+            self.env.sim.model.body_pos[:] = saved_body_pos
+            self.env.sim.model.body_quat[:] = saved_body_quat
+        if saved_goals:
+            self.env.env.parsed_problem["goal_state"] = saved_goals
+        obs = self.env.set_init_state(snapshot)
+        return obs
+
     def op_play_start(self, cam_size: int = 256) -> dict:
         if self.env is None:
             raise RuntimeError("No active scene")
+        with self._teleop_lock:
+            self.play_epoch += 1
+        self._clear_teleop_input()
+        self._flush_sse_queues()
         self.play_snapshot = self.env.sim.get_state().flatten().copy()
+        self.last_obs = self._restore_env_to_snapshot(self.play_snapshot)
         self.play_mode = True
-        self.step_count = 0
+        self._reset_play_tracking()
         return self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
 
     def _restore_play_snapshot(self):
         if self.env is None or self.play_snapshot is None:
             raise RuntimeError("No play snapshot to restore")
-        obs = self.env.set_init_state(self.play_snapshot)
-        obs, _, _, _ = self.env.step([0, 0, 0, 0, 0, 0, -1])
-        self.last_obs = obs
-        self.step_count = 0
+        with self._teleop_lock:
+            self.play_epoch += 1
+        self._clear_teleop_input()
+        self._flush_sse_queues()
+        self.last_obs = self._restore_env_to_snapshot(self.play_snapshot)
+        self._reset_play_tracking()
 
     def op_play_reset(self, cam_size: int = 256) -> dict:
         self._restore_play_snapshot()
         return self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
 
     def op_play_stop(self, cam_size: int = 256) -> dict:
+        self._clear_teleop_input()
         if self.play_snapshot is not None and self.env is not None:
             self._restore_play_snapshot()
         self.play_mode = False
         self.play_snapshot = None
+        self.play_undo_stack = []
+        self.play_redo_stack = []
+        self.play_cached_goal_status = None
         return self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
+
+    def _apply_play_checkpoint(self, cp: dict):
+        """Instantly restore exact MuJoCo, controller, gripper, Observable phase, and goal tracking to a checkpoint."""
+        with self._teleop_lock:
+            self.play_epoch += 1
+            self.teleop_input["pos"] = [0.0, 0.0, 0.0]
+            self.teleop_input["rot"] = [0.0, 0.0, 0.0]
+            self.teleop_input["wait"] = False
+            self.teleop_input["gripper"] = float(cp["gripper"])
+            self.teleop_gripper_remaining = 0
+        self.teleop_settle_remaining = 0
+        self.teleop_was_moving = False
+        self.teleop_is_running = False
+        self._flush_sse_queues()
+
+        obs = self._restore_full_sim_snapshot(cp["full_snap"])
+        self.last_obs = obs
+        self.step_count = int(cp["step_count"])
+        self.play_goal_since = list(cp["play_goal_since"])
+        self.play_all_success_step = cp["play_all_success_step"]
+        self.play_cached_goal_status = copy.deepcopy(cp.get("goal_status"))
+        self.teleop_target_pos = np.asarray(obs["robot0_eef_pos"], dtype=np.float64).copy()
+        self.teleop_target_quat = np.asarray(obs["robot0_eef_quat"], dtype=np.float64).copy()
+
+    def op_play_undo(self, cam_size: int = 256) -> dict:
+        if self.env is None or not self.play_mode or not self.play_undo_stack:
+            return {"noop": True, "reason": "not_in_play_mode", "play_history": self._play_history_summary()}
+        inp, _ = self._snapshot_teleop_input()
+        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"]:
+            return {"noop": True, "reason": "moving", "play_history": self._play_history_summary()}
+
+        if self.step_count > self.play_undo_stack[-1]["step_count"]:
+            # User hit Undo right after releasing keys (during settle tail before pause checkpoint pushed)
+            cur_cp = self._capture_play_checkpoint()
+            target_cp = self.play_undo_stack[-1]
+            cur_cp["trace_slice"] = self.play_trace[target_cp["step_count"] :]
+            self.play_redo_stack.append(cur_cp)
+            self.play_trace = self.play_trace[: target_cp["step_count"]]
+        else:
+            if len(self.play_undo_stack) <= 1:
+                return {"noop": True, "reason": "empty", "play_history": self._play_history_summary()}
+            cur_cp = self.play_undo_stack.pop()
+            target_cp = self.play_undo_stack[-1]
+            cur_cp["trace_slice"] = self.play_trace[target_cp["step_count"] : cur_cp["step_count"]]
+            self.play_redo_stack.append(cur_cp)
+            self.play_trace = self.play_trace[: target_cp["step_count"]]
+
+        self._apply_play_checkpoint(target_cp)
+        payload = self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
+        payload["gripper_closed"] = bool(target_cp["gripper"] > 0.0)
+        payload["noop"] = False
+        return payload
+
+    def op_play_redo(self, cam_size: int = 256) -> dict:
+        if self.env is None or not self.play_mode:
+            return {"noop": True, "reason": "not_in_play_mode", "play_history": self._play_history_summary()}
+        inp, _ = self._snapshot_teleop_input()
+        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"]:
+            return {"noop": True, "reason": "moving", "play_history": self._play_history_summary()}
+        if not self.play_redo_stack:
+            return {"noop": True, "reason": "empty", "play_history": self._play_history_summary()}
+
+        next_cp = self.play_redo_stack.pop()
+        trace_slice = next_cp.pop("trace_slice", [])
+        if trace_slice:
+            self.play_trace.extend(trace_slice)
+        self.play_undo_stack.append(next_cp)
+
+        self._apply_play_checkpoint(next_cp)
+        payload = self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
+        payload["gripper_closed"] = bool(next_cp["gripper"] > 0.0)
+        payload["noop"] = False
+        return payload
+
+    def op_save_replay(self, params: dict | None = None) -> dict:
+        """Deterministically re-render the executed play_trace into official-compatible JSONL + metadata + watermarked MP4."""
+        if self.env is None or not self.play_mode or self.play_snapshot is None:
+            raise RuntimeError("请先在试玩模式中完成操作后再保存回放")
+        if not self.play_trace:
+            raise RuntimeError("当前尚无已执行的步数，无法保存空回放")
+
+        params = params or {}
+        # Pause any live motion while exporting
+        with self._teleop_lock:
+            self.teleop_input["pos"] = [0.0, 0.0, 0.0]
+            self.teleop_input["rot"] = [0.0, 0.0, 0.0]
+            self.teleop_input["wait"] = False
+            self.teleop_gripper_remaining = 0
+        self.teleop_settle_remaining = 0
+        self.teleop_is_running = False
+
+        REPLAYS_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        raw_id = (
+            params.get("project_id")
+            or self.current_meta.get("scene_id")
+            or self.current_meta.get("task_name")
+            or "scene"
+        )
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_id)).strip("_")[:48] or "scene"
+        total_steps = len(self.play_trace)
+        folder_name = f"{ts}_{safe_id}_steps{total_steps}"
+        out_dir = REPLAYS_DIR / folder_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save complete live state so we can seamlessly resume play after deterministic replay rendering
+        live_full = self._capture_full_sim_snapshot()
+        live_goal_status = self._current_play_goal_status()
+        live_obs = self.last_obs
+        live_tpos = self.teleop_target_pos.copy() if self.teleop_target_pos is not None else None
+        live_tquat = self.teleop_target_quat.copy() if self.teleop_target_quat is not None else None
+
+        replay_size = 256
+        replay_writer = ReplayWriter(out_dir)
+        replay_writer.source = "teleop replay (256x256 side-by-side with corner step watermark; input-gated, idle pauses excluded)"
+        max_eef_diff = 0.0
+        replay_verified_success = False
+
+        try:
+            self._restore_env_to_snapshot(self.play_snapshot)
+            self._configure_renderer(shadows=False, size=replay_size)
+
+            def _render_pair():
+                a_arr = self.env.sim.render(width=replay_size, height=replay_size, camera_name="agentview", depth=False)
+                w_arr = self.env.sim.render(width=replay_size, height=replay_size, camera_name="robot0_eye_in_hand", depth=False)
+                a_img = Image.fromarray(np.asarray(a_arr, dtype=np.uint8)[::-1]).convert("RGB")
+                w_img = Image.fromarray(np.asarray(w_arr, dtype=np.uint8)[::-1]).convert("RGB")
+                return a_img, w_img
+
+            # Frame 0 precedes action 1 (exact alignment with evaluation_adapters/libero/replay.py)
+            a0, w0 = _render_pair()
+            a0_wm, w0_wm = _draw_step_watermark(a0, w0, 0, total_steps, success=False)
+            replay_writer._append_views([a0_wm, w0_wm])
+
+            # Deterministic replay + JSONL export
+            jsonl_path = out_dir / "trajectory-steps.jsonl"
+            with jsonl_path.open("w", encoding="utf-8") as jf:
+                for rec in self.play_trace:
+                    obs, _, _, _ = self.env.step(rec["action"])
+                    eef_now = np.asarray(obs["robot0_eef_pos"], dtype=np.float64)
+                    eef_rec = np.asarray(rec["eef_position"], dtype=np.float64)
+                    max_eef_diff = max(max_eef_diff, float(np.linalg.norm(eef_now - eef_rec)))
+                    ak, wk = _render_pair()
+                    ak_wm, wk_wm = _draw_step_watermark(ak, wk, rec["step"], total_steps, success=bool(rec["success"]))
+                    replay_writer._append_views([ak_wm, wk_wm])
+                    jf.write(json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n")
+
+            try:
+                replay_verified_success = bool(self.env.check_success())
+            except Exception:
+                replay_verified_success = False
+        finally:
+            recording = replay_writer.close()
+            # Always restore complete live play state so user's session stays bit-consistent
+            self._restore_full_sim_snapshot(live_full)
+            self.play_cached_goal_status = live_goal_status
+            self.last_obs = live_obs
+            self.teleop_target_pos = live_tpos
+            self.teleop_target_quat = live_tquat
+
+        recording["cameras"] = ["agentview", "robot0_eye_in_hand"]
+        recording["watermark"] = True
+        recording["input_gated"] = True
+        (out_dir / "replay-info.json").write_text(json.dumps(recording, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Save initial state .npy for future deterministic direct replay / audit
+        np.save(out_dir / "init_state.npy", self.play_snapshot)
+        init_sha256 = hashlib.sha256(self.play_snapshot.tobytes()).hexdigest()
+
+        stats = self._play_stats_summary()
+        # Compute scoring v2 preview using official GoalScore when reference steps exist
+        goal_details = self.play_trace[-1].get("targets") or []
+        ref_steps_meta = self.current_meta.get("reference_steps")
+        if not ref_steps_meta or len(ref_steps_meta) != len(goal_details):
+            ref_steps_meta = stats["recommended_reference_steps"] or ([max(1, total_steps)] * len(goal_details))
+        score_v2 = None
+        targets_v2 = []
+        if goal_details and ref_steps_meta and len(ref_steps_meta) == len(goal_details):
+            try:
+                gs = GoalScore([max(1, int(x)) for x in ref_steps_meta])
+                for rec in self.play_trace:
+                    t_states = [bool(t["completed"]) for t in (rec.get("targets") or [])]
+                    if len(t_states) == len(ref_steps_meta):
+                        gs.update(rec["step"], t_states)
+                score_v2 = gs.result()
+                targets_v2 = gs.targets()
+                for t_out, t_meta in zip(targets_v2, goal_details):
+                    t_out["predicate"] = t_meta.get("predicate")
+                    t_out["args"] = t_meta.get("args")
+            except Exception:
+                targets_v2 = goal_details
+        else:
+            targets_v2 = goal_details
+
+        wall_elapsed = round(max(0.0, time.monotonic() - self.play_started_wall), 2)
+        success_matches = (not stats["all_goals_satisfied"]) or bool(replay_verified_success)
+        replay_verified = bool(max_eef_diff < 5e-4 and success_matches)
+        traj_payload = {
+            "format": "wujie-libero-teleop-replay-v1",
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "task_name": self.current_meta.get("task_name") or normalize_task_name((self.current_spec or {}).get("instruction", "")),
+            "instruction": (self.current_spec or {}).get("instruction") or self.current_meta.get("instruction", ""),
+            "scene": {
+                "mode": self.mode,
+                "project_kind": params.get("project_kind") or self.mode,
+                "project_id": params.get("project_id") or self.current_meta.get("scene_id") or safe_id,
+                "label": params.get("project_label") or self.current_meta.get("label") or safe_id,
+                "arena_id": (self.current_spec or {}).get("arena_id", "tabletop"),
+                "init_state_id": self.current_meta.get("init_state_id"),
+                "init_state_sha256": init_sha256,
+            },
+            "teleop_config": {
+                "control_freq_hz": TELEOP_CONTROL_HZ,
+                "v_max_m_s": TELEOP_V_MAX,
+                "w_max_rad_s": TELEOP_W_MAX,
+                "shift_scale": TELEOP_SHIFT_SCALE,
+                "kp_pos": TELEOP_KP_POS,
+                "kp_rot": TELEOP_KP_ROT,
+                "max_lead_pos": TELEOP_MAX_LEAD_POS,
+                "max_lead_rot": TELEOP_MAX_LEAD_ROT,
+                "diagonal_mode": "libero-box",
+                "input_gated": True,
+            },
+            "summary": {
+                **stats,
+                "wall_seconds": wall_elapsed,
+                "replay_verified": replay_verified,
+                "replay_verified_success": replay_verified_success,
+                "replay_max_eef_diff_m": round(max_eef_diff, 7),
+            },
+            "status": "completed",
+            "termination": "success" if stats["all_goals_satisfied"] else "manual_save",
+            "execution_seconds": stats["active_sim_seconds"],
+            "scoring_version": 2,
+            "targets": targets_v2,
+            "score": score_v2,
+            "recording": recording,
+            "steps": self.play_trace,
+        }
+        traj_tmp = out_dir / "trajectory.json.tmp"
+        traj_tmp.write_text(json.dumps(traj_payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        traj_tmp.replace(out_dir / "trajectory.json")
+
+        rel_dir = str(out_dir.relative_to(STUDIO_DIR)).replace("\\", "/")
+        return {
+            "saved": True,
+            "replay_dir": rel_dir,
+            "files": {
+                "mp4": f"{rel_dir}/replay.mp4" if recording.get("available") else None,
+                "jsonl": f"{rel_dir}/trajectory-steps.jsonl",
+                "metadata": f"{rel_dir}/trajectory.json",
+                "replay_info": f"{rel_dir}/replay-info.json",
+                "init_state": f"{rel_dir}/init_state.npy",
+            },
+            "recording": recording,
+            "summary": traj_payload["summary"],
+            "targets": targets_v2,
+        }
 
     def op_capture_state(self, clear: bool = False) -> dict:
         if self.env is None:
@@ -1250,8 +2351,40 @@ def _delete_custom_project(project_id: str) -> dict:
 
 
 class StudioHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, format, *args):
+        # Silence high-frequency teleop input logs so stderr stays clean
+        if args and isinstance(args[0], str) and "/api/teleop/input" in args[0]:
+            return
         sys.stderr.write(f"[studio] {self.address_string()} - {format % args}\n")
+
+    def _handle_sse_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+        client_q = ENGINE.register_sse_client()
+        try:
+            hello = json.dumps({"type": "hello", "play_mode": ENGINE.play_mode, "step_count": ENGINE.step_count})
+            self.wfile.write(f"data: {hello}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = client_q.get(timeout=15.0)
+                    self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            ENGINE.unregister_sse_client(client_q)
 
     def _send_json(self, data: dict, status: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1294,6 +2427,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "public": ENGINE._load_public_scenes_list(),
                     "custom": _list_custom_projects(),
                 })
+            if path == "/api/teleop/stream":
+                return self._handle_sse_stream()
             if path == "/api/health":
                 return self._send_json({"ok": True, "mode": ENGINE.mode})
             self.send_error(404, "Not found")
@@ -1412,6 +2547,17 @@ class StudioHandler(BaseHTTPRequestHandler):
                 out = _delete_custom_project(body["id"])
                 out["custom"] = _list_custom_projects()
                 return self._send_json(out)
+            if path == "/api/teleop/input":
+                return self._send_json(ENGINE.update_teleop_input(body))
+            if path == "/api/play/save_replay":
+                res = ENGINE.call(ENGINE.op_save_replay, body)
+                return self._send_json(res)
+            if path == "/api/play/undo":
+                res = ENGINE.call(ENGINE.op_play_undo, int(body.get("cam_size", 256)))
+                return self._send_json(res)
+            if path == "/api/play/redo":
+                res = ENGINE.call(ENGINE.op_play_redo, int(body.get("cam_size", 256)))
+                return self._send_json(res)
             if path == "/api/play/start":
                 res = ENGINE.call(ENGINE.op_play_start, int(body.get("cam_size", 256)))
                 return self._send_json(res)

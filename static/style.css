@@ -1003,3 +1003,32 @@ body.play-mode.driver-mode .teleop-telemetry {
       "telemetry";
   }
 }
+
+.teleop-pill.live {
+  color: #8ef5a4;
+  border-color: var(--success);
+  background: rgba(46, 160, 67, 0.2);
+}
+.teleop-pill.settling {
+  color: #ffe08a;
+  border-color: var(--warn);
+  background: rgba(210, 153, 34, 0.18);
+}
+.teleop-pill.paused {
+  color: #9cb0d8;
+  border-color: #3a4663;
+  background: rgba(255, 255, 255, 0.05);
+}
+.teleop-grid .btn.holding {
+  border-color: var(--accent);
+  background: rgba(76, 141, 255, 0.28);
+  color: #ffffff;
+}
+#teleop-replay-status {
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(46, 160, 67, 0.12);
+  border: 1px solid rgba(46, 160, 67, 0.35);
+  color: #b7f5c4;
+  word-break: break-all;
+}
