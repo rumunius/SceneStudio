@@ -1315,10 +1315,15 @@ class StudioEngine:
         except Exception:
             return None
 
-    def _extract_full_geometry(self) -> dict:
+    def _extract_full_geometry(self, cached_mesh_hashes: set[str] | None = None,
+                               cached_texture_hashes: set[str] | None = None) -> dict:
         m = self.env.sim.model
+        cached_mesh_hashes = cached_mesh_hashes or set()
+        cached_texture_hashes = cached_texture_hashes or set()
         meshes = {}
         textures = {}
+        mesh_hashes = {}
+        texture_hashes = {}
         geoms = []
         used_meshes = set()
         used_textures = set()
@@ -1384,32 +1389,47 @@ class StudioEngine:
                 exp_verts = np.ascontiguousarray(verts[flat_faces], dtype=np.float32)
                 ftc = np.asarray(m.mesh_facetexcoord[f_adr : f_adr + f_num], dtype=np.int32).reshape(-1)
                 exp_uvs = np.ascontiguousarray(m.mesh_texcoord[tc_adr + ftc], dtype=np.float32)
-                meshes[str(mid)] = {
+                mesh = {
                     "indexed": False,
                     "verts_b64": base64.b64encode(exp_verts.tobytes()).decode("ascii"),
                     "uvs_b64": base64.b64encode(exp_uvs.tobytes()).decode("ascii"),
                 }
             else:
-                meshes[str(mid)] = {
+                mesh = {
                     "indexed": True,
                     "verts_b64": base64.b64encode(verts.tobytes()).decode("ascii"),
                     "faces_b64": base64.b64encode(faces.tobytes()).decode("ascii"),
                 }
+            digest = hashlib.sha256()
+            for field in ("verts_b64", "uvs_b64", "faces_b64"):
+                if field in mesh:
+                    digest.update(mesh[field].encode("ascii"))
+            mesh_hash = digest.hexdigest()
+            mesh_hashes[str(mid)] = mesh_hash
+            if mesh_hash not in cached_mesh_hashes:
+                meshes[str(mid)] = mesh
 
         for tid in sorted(used_textures):
             b64 = self._extract_texture_jpeg(m, tid, max_dim=512)
             if b64:
-                textures[str(tid)] = b64
+                texture_hash = hashlib.sha256(b64.encode("ascii")).hexdigest()
+                texture_hashes[str(tid)] = texture_hash
+                if texture_hash not in cached_texture_hashes:
+                    textures[str(tid)] = b64
 
         available_cams = [m.camera_id2name(i) for i in range(m.ncam)]
         return {
             "meshes": meshes,
             "textures": textures,
+            "mesh_hashes": mesh_hashes,
+            "texture_hashes": texture_hashes,
             "geoms": geoms,
             "available_cameras": available_cams,
         }
 
-    def _state_payload(self, include_geometry: bool = False, cam_size: int = 256, extra_cam: str | None = None, shadows: bool = True) -> dict:
+    def _state_payload(self, include_geometry: bool = False, cam_size: int = 256, extra_cam: str | None = None,
+                       shadows: bool = True, cached_mesh_hashes: set[str] | None = None,
+                       cached_texture_hashes: set[str] | None = None) -> dict:
         arena = ARENA_BY_ID.get((self.current_spec or {}).get("arena_id", "tabletop"), ARENA_BY_ID["tabletop"])
         goal_status = self._current_play_goal_status() if self.play_mode else self._eval_goals()
         payload = {
@@ -1436,7 +1456,7 @@ class StudioEngine:
                 "gripper_qpos": [round(float(v), 4) for v in self.last_obs["robot0_gripper_qpos"]],
             }
         if include_geometry:
-            payload["geometry"] = self._extract_full_geometry()
+            payload["geometry"] = self._extract_full_geometry(cached_mesh_hashes, cached_texture_hashes)
         return payload
 
     # --- Public operations (run inside worker thread) ---
@@ -1525,7 +1545,10 @@ class StudioEngine:
         payload["geometry_included"] = include_geometry
         return payload
 
-    def op_build_custom(self, spec: dict, settle_steps: int = 25, shadows: bool = True) -> dict:
+    def op_build_custom(self, spec: dict, settle_steps: int = 25, shadows: bool = True,
+                        cached_mesh_hashes: list[str] | None = None,
+                        cached_texture_hashes: list[str] | None = None,
+                        include_geometry: bool = True) -> dict:
         from libero.libero.envs import OffScreenRenderEnv
 
         bddl_text = build_bddl(spec)
@@ -1620,7 +1643,13 @@ class StudioEngine:
             "task_name": normalize_task_name(spec.get("instruction", "")),
         }
         self.saved_states = [self.env.sim.get_state().flatten().copy()]
-        return self._state_payload(include_geometry=True, cam_size=256, shadows=shadows)
+        return self._state_payload(
+            include_geometry=include_geometry,
+            cam_size=256,
+            shadows=shadows,
+            cached_mesh_hashes=set(cached_mesh_hashes or []),
+            cached_texture_hashes=set(cached_texture_hashes or []),
+        )
 
     def op_set_item_pose(self, name: str, x: float, y: float, z: float | None, yaw: float, shadows: bool = False, quat: list[float] | None = None) -> dict:
         if self.env is None:
@@ -2505,6 +2534,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     body["spec"],
                     int(body.get("settle_steps", 25)),
                     bool(body.get("shadows", True)),
+                    body.get("cached_mesh_hashes"),
+                    body.get("cached_texture_hashes"),
+                    bool(body.get("include_geometry", True)),
                 )
                 return self._send_json(res)
             if path == "/api/set_item_pose":
@@ -2591,6 +2623,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     proj["spec"],
                     int(body.get("settle_steps", 20)),
                     bool(body.get("shadows", False)),
+                    body.get("cached_mesh_hashes"),
+                    body.get("cached_texture_hashes"),
+                    bool(body.get("include_geometry", True)),
                 )
                 res["project"] = proj
                 return self._send_json(res)

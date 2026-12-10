@@ -234,6 +234,45 @@ function preserveActivePublicGeometry() {
   };
 }
 
+function geometryAssetCacheRequest() {
+  const geometry = state.sceneData?.geometry;
+  return {
+    geometry,
+    body: {
+      cached_mesh_hashes: Object.values(geometry?.mesh_hashes || {}),
+      cached_texture_hashes: Object.values(geometry?.texture_hashes || {}),
+    },
+  };
+}
+
+function restoreCachedGeometryAssets(data, cachedGeometry) {
+  if (!data.geometry || !cachedGeometry) return;
+
+  const cachedMeshes = new Map();
+  for (const [id, hash] of Object.entries(cachedGeometry.mesh_hashes || {})) {
+    if (cachedGeometry.meshes?.[id]) cachedMeshes.set(hash, cachedGeometry.meshes[id]);
+  }
+  for (const [id, hash] of Object.entries(data.geometry.mesh_hashes || {})) {
+    if (!data.geometry.meshes[id]) {
+      const mesh = cachedMeshes.get(hash);
+      if (!mesh) throw new Error('几何网格缓存缺失，请重新加载');
+      data.geometry.meshes[id] = mesh;
+    }
+  }
+
+  const cachedTextures = new Map();
+  for (const [id, hash] of Object.entries(cachedGeometry.texture_hashes || {})) {
+    if (cachedGeometry.textures?.[id]) cachedTextures.set(hash, cachedGeometry.textures[id]);
+  }
+  for (const [id, hash] of Object.entries(data.geometry.texture_hashes || {})) {
+    if (!data.geometry.textures[id]) {
+      const texture = cachedTextures.get(hash);
+      if (!texture) throw new Error('几何纹理缓存缺失，请重新加载');
+      data.geometry.textures[id] = texture;
+    }
+  }
+}
+
 function findSpecItem(name) {
   return (state.spec?.items || []).find((i) => i.name === name) || null;
 }
@@ -1458,7 +1497,13 @@ async function loadCustomProject(projectId, skipConfirm = false) {
   if (!skipConfirm) await confirmDiscardOrSave();
   setLoading(true, `正在加载原创题 ${projectId}...`);
   try {
-    const data = await api('/api/projects/load', { id: projectId, settle_steps: 20 });
+    const geometryCache = geometryAssetCacheRequest();
+    const data = await api('/api/projects/load', {
+      id: projectId,
+      settle_steps: 20,
+      ...geometryCache.body,
+    });
+    restoreCachedGeometryAssets(data, geometryCache.geometry);
     const proj = data.project;
     preserveActivePublicGeometry();
     state.activeProject = { kind: 'custom', id: proj.id, label: proj.label };
@@ -1483,7 +1528,11 @@ async function loadCustomProject(projectId, skipConfirm = false) {
 async function cloneCustomProject(p) {
   setLoading(true, `正在复制「${p.label}」...`);
   try {
-    const loaded = await api('/api/projects/load', { id: p.id, settle_steps: 5 });
+    const loaded = await api('/api/projects/load', {
+      id: p.id,
+      settle_steps: 5,
+      include_geometry: false,
+    });
     const newId = `custom-${Date.now().toString(36)}`;
     const newLabel = `${p.label} (副本)`;
     const saved = await api('/api/projects/save', { id: newId, label: newLabel, spec: loaded.spec });
@@ -1593,11 +1642,14 @@ async function rebuildCustomScene(settleSteps = 20, opts = {}) {
       specToSend.joint_overrides = jointOverrides;
     }
 
+    const geometryCache = geometryAssetCacheRequest();
     const data = await api('/api/build_custom', {
       spec: specToSend,
       settle_steps: settleSteps,
       shadows: false,
+      ...geometryCache.body,
     });
+    restoreCachedGeometryAssets(data, geometryCache.geometry);
     preserveActivePublicGeometry();
     state.gripperClosed = false;
     syncGripperButton();

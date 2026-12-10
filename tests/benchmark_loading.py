@@ -80,6 +80,27 @@ def validate_settle_response(data: dict) -> dict:
     return {"camera_names": sorted(cameras), "item_count": len(data["items"])}
 
 
+def validate_cached_assets(data: dict, cached_mesh_hashes: set[str], cached_texture_hashes: set[str]) -> dict:
+    geometry = data.get("geometry")
+    assert isinstance(geometry, dict), "custom response has no geometry data"
+    mesh_hashes = geometry.get("mesh_hashes") or {}
+    texture_hashes = geometry.get("texture_hashes") or {}
+    meshes = geometry.get("meshes") or {}
+    textures = geometry.get("textures") or {}
+    missing_mesh_hashes = {mesh_hashes[key] for key in mesh_hashes.keys() - meshes.keys()}
+    missing_texture_hashes = {texture_hashes[key] for key in texture_hashes.keys() - textures.keys()}
+    assert missing_mesh_hashes <= cached_mesh_hashes, "server omitted a mesh absent from the client cache"
+    assert missing_texture_hashes <= cached_texture_hashes, "server omitted a texture absent from the client cache"
+    assert missing_mesh_hashes, "the custom build reused no cached mesh data"
+    return {
+        "mesh_count": len(mesh_hashes),
+        "mesh_assets_reused": len(missing_mesh_hashes),
+        "texture_count": len(texture_hashes),
+        "texture_assets_reused": len(missing_texture_hashes),
+        "geom_count": len(geometry.get("geoms") or []),
+    }
+
+
 def summarize(samples: list[dict]) -> dict:
     timings = [sample["elapsed_ms"] for sample in samples]
     return {
@@ -141,13 +162,51 @@ def run_benchmark(base_url: str, runs: int) -> dict:
         "/api/load_public",
         {"scene_id": "libero-1", "init_state_id": 0, "shadows": False},
     )
+    base_geometry = public_scene["geometry"]
+    base_mesh_hashes = set(base_geometry.get("mesh_hashes", {}).values())
+    base_texture_hashes = set(base_geometry.get("texture_hashes", {}).values())
+    add_spec = json.loads(json.dumps(public_scene["spec"]))
+    source_item = next(item for item in add_spec["items"] if item.get("kind") == "object")
+    added_item = dict(source_item)
+    added_item["name"] = f"{source_item['type']}_benchmark_copy"
+    added_item["x"] = round(float(source_item.get("x", 0)) + 0.22, 3)
+    added_item["y"] = round(float(source_item.get("y", 0)) + 0.16, 3)
+    add_spec["items"].append(added_item)
+    full_add_data, full_add_bytes, full_add_ms = request_json(
+        base_url,
+        "/api/build_custom",
+        {"spec": add_spec, "settle_steps": 0, "shadows": False},
+    )
+    assert full_add_data.get("geometry", {}).get("geoms")
     custom_data, custom_bytes, custom_ms = request_json(
         base_url,
         "/api/build_custom",
-        {"spec": public_scene["spec"], "settle_steps": 0, "shadows": False},
+        {
+            "spec": add_spec,
+            "settle_steps": 0,
+            "shadows": False,
+            "cached_mesh_hashes": sorted(base_mesh_hashes),
+            "cached_texture_hashes": sorted(base_texture_hashes),
+        },
     )
     assert custom_data.get("mode") == "custom", "custom scene response has the wrong mode"
     assert custom_data.get("geometry", {}).get("geoms"), "custom scene response has no geometry"
+    add_asset_shape = validate_cached_assets(custom_data, base_mesh_hashes, base_texture_hashes)
+    added_mesh_hashes = set(custom_data["geometry"]["mesh_hashes"].values())
+    added_texture_hashes = set(custom_data["geometry"]["texture_hashes"].values())
+    delete_data, delete_bytes, delete_ms = request_json(
+        base_url,
+        "/api/build_custom",
+        {
+            "spec": public_scene["spec"],
+            "settle_steps": 0,
+            "shadows": False,
+            "cached_mesh_hashes": sorted(added_mesh_hashes),
+            "cached_texture_hashes": sorted(added_texture_hashes),
+        },
+    )
+    assert delete_data.get("mode") == "custom"
+    delete_asset_shape = validate_cached_assets(delete_data, added_mesh_hashes, added_texture_hashes)
     restored_scene, restored_bytes, restored_ms = request_json(
         base_url,
         "/api/load_public",
@@ -155,8 +214,13 @@ def run_benchmark(base_url: str, runs: int) -> dict:
     )
     assert (restored_scene.get("meta") or {}).get("scene_id") == "libero-1"
     custom_transition = {
-        "custom_build": {"elapsed_ms": round(custom_ms, 1), "response_bytes": custom_bytes,
-                         "geom_count": len(custom_data["geometry"]["geoms"])},
+        "add_object": {
+            "uncached": {"elapsed_ms": round(full_add_ms, 1), "response_bytes": full_add_bytes},
+            "cached": {"elapsed_ms": round(custom_ms, 1), "response_bytes": custom_bytes,
+                       **add_asset_shape},
+        },
+        "delete_object": {"elapsed_ms": round(delete_ms, 1), "response_bytes": delete_bytes,
+                          **delete_asset_shape},
         "return_to_cached_public": {"elapsed_ms": round(restored_ms, 1),
                                      "response_bytes": restored_bytes,
                                      **validate_load_response(restored_scene)},
