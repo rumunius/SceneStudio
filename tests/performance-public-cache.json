@@ -1,0 +1,186 @@
+{
+  "captured_at": "2026-12-10T11:15:51.560727+00:00",
+  "base_url": "http://127.0.0.1:8765",
+  "scene_id": "libero-1",
+  "init_state_id": 0,
+  "settle_steps": 35,
+  "cold_load": {
+    "elapsed_ms": 16642.6,
+    "response_bytes": 21703112,
+    "geom_count": 82,
+    "mesh_count": 67,
+    "texture_count": 13,
+    "camera_names": [
+      "agentview",
+      "robot0_eye_in_hand"
+    ],
+    "item_count": 7
+  },
+  "warm_load": {
+    "runs": [
+      {
+        "elapsed_ms": 7744.8,
+        "response_bytes": 21703112,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "elapsed_ms": 7423.6,
+        "response_bytes": 21703112,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "median_ms": 7584.2,
+    "min_ms": 7423.6,
+    "max_ms": 7744.8
+  },
+  "manual_settle": {
+    "runs": [
+      {
+        "elapsed_ms": 733.6,
+        "response_bytes": 40500,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "elapsed_ms": 746.6,
+        "response_bytes": 40519,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "median_ms": 740.1,
+    "min_ms": 733.6,
+    "max_ms": 746.6
+  },
+  "public_switch_sequence": {
+    "sequence": [
+      "libero-1",
+      "libero-2",
+      "libero-1"
+    ],
+    "measured_visits": [
+      {
+        "run": 1,
+        "scene_id": "libero-2",
+        "elapsed_ms": 11303.9,
+        "response_bytes": 24756209,
+        "geom_count": 67,
+        "mesh_count": 59,
+        "texture_count": 9,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "run": 1,
+        "scene_id": "libero-1",
+        "elapsed_ms": 7740.2,
+        "response_bytes": 21703112,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "run": 2,
+        "scene_id": "libero-2",
+        "elapsed_ms": 6779.0,
+        "response_bytes": 24756209,
+        "geom_count": 67,
+        "mesh_count": 59,
+        "texture_count": 9,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "run": 2,
+        "scene_id": "libero-1",
+        "elapsed_ms": 7754.7,
+        "response_bytes": 21703112,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "scene_shapes": {
+      "libero-1": {
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      "libero-2": {
+        "geom_count": 67,
+        "mesh_count": 59,
+        "texture_count": 9,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    }
+  },
+  "public_custom_public_transition": {
+    "custom_build": {
+      "elapsed_ms": 12195.8,
+      "response_bytes": 21703754,
+      "geom_count": 82
+    },
+    "return_to_cached_public": {
+      "elapsed_ms": 7295.0,
+      "response_bytes": 21703112,
+      "geom_count": 82,
+      "mesh_count": 67,
+      "texture_count": 13,
+      "camera_names": [
+        "agentview",
+        "robot0_eye_in_hand"
+      ],
+      "item_count": 7
+    }
+  },
+  "memory_snapshot": {
+    "one_active_environment_gib": 1.536,
+    "one_active_plus_one_cached_environment_gib": 2.268,
+    "additional_container_memory_gib": 0.732
+  }
+}

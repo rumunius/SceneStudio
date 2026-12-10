@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -410,6 +411,7 @@ class StudioEngine:
 
     def __init__(self):
         self.env = None
+        self._public_env_cache: OrderedDict[str, object] = OrderedDict()
         self.mode = "idle"
         self.play_mode = False
         self.play_snapshot = None
@@ -632,7 +634,7 @@ class StudioEngine:
             raise RuntimeError(payload)
         return payload
 
-    def _close_env(self):
+    def _reset_play_context(self):
         self.play_mode = False
         self.play_snapshot = None
         self._clear_teleop_input()
@@ -642,13 +644,33 @@ class StudioEngine:
         self.play_goal_since = []
         self.play_all_success_step = None
         self.play_cached_goal_status = None
+
+    def _close_env(self, cache_public: bool = False):
+        self._reset_play_context()
         if self.env is not None:
-            try:
-                self.env.close()
-            except Exception:
-                pass
+            scene_id = self.current_meta.get("scene_id") if self.mode == "public" else None
+            if cache_public and scene_id:
+                previous = self._public_env_cache.pop(scene_id, None)
+                if previous is not None and previous is not self.env:
+                    try:
+                        previous.close()
+                    except Exception:
+                        pass
+                self._public_env_cache[scene_id] = self.env
+                self._public_env_cache.move_to_end(scene_id)
+                while len(self._public_env_cache) > 1:
+                    _, evicted = self._public_env_cache.popitem(last=False)
+                    try:
+                        evicted.close()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self.env.close()
+                except Exception:
+                    pass
             self.env = None
-            self.last_obs = None
+        self.last_obs = None
 
     def _is_scene_settled(self) -> bool:
         """Check whether free-joint objects and EEF are physically calm enough to pause stepping."""
@@ -1293,10 +1315,15 @@ class StudioEngine:
         except Exception:
             return None
 
-    def _extract_full_geometry(self) -> dict:
+    def _extract_full_geometry(self, cached_mesh_hashes: set[str] | None = None,
+                               cached_texture_hashes: set[str] | None = None) -> dict:
         m = self.env.sim.model
+        cached_mesh_hashes = cached_mesh_hashes or set()
+        cached_texture_hashes = cached_texture_hashes or set()
         meshes = {}
         textures = {}
+        mesh_hashes = {}
+        texture_hashes = {}
         geoms = []
         used_meshes = set()
         used_textures = set()
@@ -1362,32 +1389,47 @@ class StudioEngine:
                 exp_verts = np.ascontiguousarray(verts[flat_faces], dtype=np.float32)
                 ftc = np.asarray(m.mesh_facetexcoord[f_adr : f_adr + f_num], dtype=np.int32).reshape(-1)
                 exp_uvs = np.ascontiguousarray(m.mesh_texcoord[tc_adr + ftc], dtype=np.float32)
-                meshes[str(mid)] = {
+                mesh = {
                     "indexed": False,
                     "verts_b64": base64.b64encode(exp_verts.tobytes()).decode("ascii"),
                     "uvs_b64": base64.b64encode(exp_uvs.tobytes()).decode("ascii"),
                 }
             else:
-                meshes[str(mid)] = {
+                mesh = {
                     "indexed": True,
                     "verts_b64": base64.b64encode(verts.tobytes()).decode("ascii"),
                     "faces_b64": base64.b64encode(faces.tobytes()).decode("ascii"),
                 }
+            digest = hashlib.sha256()
+            for field in ("verts_b64", "uvs_b64", "faces_b64"):
+                if field in mesh:
+                    digest.update(mesh[field].encode("ascii"))
+            mesh_hash = digest.hexdigest()
+            mesh_hashes[str(mid)] = mesh_hash
+            if mesh_hash not in cached_mesh_hashes:
+                meshes[str(mid)] = mesh
 
         for tid in sorted(used_textures):
             b64 = self._extract_texture_jpeg(m, tid, max_dim=512)
             if b64:
-                textures[str(tid)] = b64
+                texture_hash = hashlib.sha256(b64.encode("ascii")).hexdigest()
+                texture_hashes[str(tid)] = texture_hash
+                if texture_hash not in cached_texture_hashes:
+                    textures[str(tid)] = b64
 
         available_cams = [m.camera_id2name(i) for i in range(m.ncam)]
         return {
             "meshes": meshes,
             "textures": textures,
+            "mesh_hashes": mesh_hashes,
+            "texture_hashes": texture_hashes,
             "geoms": geoms,
             "available_cameras": available_cams,
         }
 
-    def _state_payload(self, include_geometry: bool = False, cam_size: int = 256, extra_cam: str | None = None, shadows: bool = True) -> dict:
+    def _state_payload(self, include_geometry: bool = False, cam_size: int = 256, extra_cam: str | None = None,
+                       shadows: bool = True, cached_mesh_hashes: set[str] | None = None,
+                       cached_texture_hashes: set[str] | None = None) -> dict:
         arena = ARENA_BY_ID.get((self.current_spec or {}).get("arena_id", "tabletop"), ARENA_BY_ID["tabletop"])
         goal_status = self._current_play_goal_status() if self.play_mode else self._eval_goals()
         payload = {
@@ -1414,12 +1456,13 @@ class StudioEngine:
                 "gripper_qpos": [round(float(v), 4) for v in self.last_obs["robot0_gripper_qpos"]],
             }
         if include_geometry:
-            payload["geometry"] = self._extract_full_geometry()
+            payload["geometry"] = self._extract_full_geometry(cached_mesh_hashes, cached_texture_hashes)
         return payload
 
     # --- Public operations (run inside worker thread) ---
 
-    def op_load_public(self, scene_id: str, init_state_id: int | None = None, shadows: bool = True) -> dict:
+    def op_load_public(self, scene_id: str, init_state_id: int | None = None, shadows: bool = True,
+                       include_geometry: bool = True, cached_geometry_key: str | None = None) -> dict:
         import torch
         from libero.libero import benchmark, get_libero_path
         from libero.libero.envs import OffScreenRenderEnv
@@ -1428,32 +1471,55 @@ class StudioEngine:
         scene = next((s for s in scenes if s["id"] == scene_id), None)
         if scene is None:
             raise ValueError(f"Unknown public scene: {scene_id}")
+        geometry_key = f"{scene['suite']}:{scene['task_id']}"
+        include_geometry = include_geometry and cached_geometry_key != geometry_key
 
-        self._close_env()
+        same_active_scene = (
+            self.env is not None
+            and self.mode == "public"
+            and self.current_meta.get("scene_id") == scene_id
+        )
+        cached_env = self._public_env_cache.pop(scene_id, None) if not same_active_scene else None
+        if same_active_scene:
+            env = self.env
+            self._reset_play_context()
+        else:
+            self._close_env(cache_public=True)
+            env = cached_env
         suite = benchmark.get_benchmark_dict()[scene["suite"]](task_order_index=0)
         task = suite.get_task(scene["task_id"])
         bddl_path = Path(suite.get_task_bddl_file_path(scene["task_id"]))
         bddl_text = bddl_path.read_text(encoding="utf-8")
+        if env is None:
+            env = OffScreenRenderEnv(
+                bddl_file_name=str(bddl_path),
+                camera_heights=128,
+                camera_widths=128,
+                horizon=scene.get("max_steps", 600) + 50,
+                ignore_done=True,
+                control_freq=20,
+            )
+        try:
+            env.seed(scene.get("seed", 42))
+            _disable_camera_observables(env)
+            env.reset()
 
-        env = OffScreenRenderEnv(
-            bddl_file_name=str(bddl_path),
-            camera_heights=128,
-            camera_widths=128,
-            horizon=scene.get("max_steps", 600) + 50,
-            ignore_done=True,
-            control_freq=20,
-        )
-        env.seed(scene.get("seed", 42))
-        env.reset()
-        _disable_camera_observables(env)
-
-        states_file = Path(get_libero_path("init_states")) / task.problem_folder / task.init_states_file
-        states = torch.load(states_file, map_location="cpu", weights_only=False)
-        idx = scene["init_state_id"] if init_state_id is None else int(init_state_id)
-        idx = max(0, min(idx, len(states) - 1))
-        obs = env.set_init_state(states[idx])
-        for _ in range(10):
-            obs, _, _, _ = env.step([0, 0, 0, 0, 0, 0, -1])
+            states_file = Path(get_libero_path("init_states")) / task.problem_folder / task.init_states_file
+            states = torch.load(states_file, map_location="cpu", weights_only=False)
+            idx = scene["init_state_id"] if init_state_id is None else int(init_state_id)
+            idx = max(0, min(idx, len(states) - 1))
+            obs = env.set_init_state(states[idx])
+            for _ in range(10):
+                obs, _, _, _ = env.step([0, 0, 0, 0, 0, 0, -1])
+        except BaseException:
+            try:
+                env.close()
+            except Exception:
+                pass
+            if self.env is env:
+                self.env = None
+                self.last_obs = None
+            raise
 
         self.env = env
         self.last_obs = obs
@@ -1474,14 +1540,20 @@ class StudioEngine:
             "reference_steps": scene.get("scoring", {}).get("reference_steps", [300]),
         }
         self.saved_states = [self.env.sim.get_state().flatten().copy()]
-        return self._state_payload(include_geometry=True, cam_size=256, extra_cam="agentview", shadows=shadows)
+        payload = self._state_payload(include_geometry=include_geometry, cam_size=256, shadows=shadows)
+        payload["geometry_key"] = geometry_key
+        payload["geometry_included"] = include_geometry
+        return payload
 
-    def op_build_custom(self, spec: dict, settle_steps: int = 25, shadows: bool = True) -> dict:
+    def op_build_custom(self, spec: dict, settle_steps: int = 25, shadows: bool = True,
+                        cached_mesh_hashes: list[str] | None = None,
+                        cached_texture_hashes: list[str] | None = None,
+                        include_geometry: bool = True) -> dict:
         from libero.libero.envs import OffScreenRenderEnv
 
         bddl_text = build_bddl(spec)
         self._tmp_bddl.write_text(bddl_text, encoding="utf-8")
-        self._close_env()
+        self._close_env(cache_public=True)
 
         env = OffScreenRenderEnv(
             bddl_file_name=str(self._tmp_bddl),
@@ -1492,8 +1564,8 @@ class StudioEngine:
             control_freq=20,
         )
         env.seed(int(spec.get("seed", 101)))
-        obs = env.reset()
         _disable_camera_observables(env)
+        obs = env.reset()
 
         # Apply exact XY/Z/Yaw (and full quaternion when saved) to both free-joint objects and static fixtures
         m = env.sim.model
@@ -1571,7 +1643,13 @@ class StudioEngine:
             "task_name": normalize_task_name(spec.get("instruction", "")),
         }
         self.saved_states = [self.env.sim.get_state().flatten().copy()]
-        return self._state_payload(include_geometry=True, cam_size=256, extra_cam="agentview", shadows=shadows)
+        return self._state_payload(
+            include_geometry=include_geometry,
+            cam_size=256,
+            shadows=shadows,
+            cached_mesh_hashes=set(cached_mesh_hashes or []),
+            cached_texture_hashes=set(cached_texture_hashes or []),
+        )
 
     def op_set_item_pose(self, name: str, x: float, y: float, z: float | None, yaw: float, shadows: bool = False, quat: list[float] | None = None) -> dict:
         if self.env is None:
@@ -1788,7 +1866,7 @@ class StudioEngine:
                     it["yaw"] = round(quat_wxyz_to_yaw(quat), 4)
                     it["quat"] = [round(float(v), 5) for v in quat]
             self.current_bddl_text = build_bddl(self.current_spec)
-        return self._state_payload(include_geometry=False, cam_size=256, extra_cam="agentview", shadows=shadows)
+        return self._state_payload(include_geometry=False, cam_size=256, shadows=shadows)
 
     def op_step(self, action: list[float], repeat: int = 4, shadows: bool = False, cam_size: int = 256) -> dict:
         if self.env is None:
@@ -2446,6 +2524,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                     body["scene_id"],
                     body.get("init_state_id"),
                     bool(body.get("shadows", True)),
+                    bool(body.get("include_geometry", True)),
+                    body.get("cached_geometry_key"),
                 )
                 return self._send_json(res)
             if path == "/api/build_custom":
@@ -2454,6 +2534,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     body["spec"],
                     int(body.get("settle_steps", 25)),
                     bool(body.get("shadows", True)),
+                    body.get("cached_mesh_hashes"),
+                    body.get("cached_texture_hashes"),
+                    bool(body.get("include_geometry", True)),
                 )
                 return self._send_json(res)
             if path == "/api/set_item_pose":
@@ -2540,6 +2623,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     proj["spec"],
                     int(body.get("settle_steps", 20)),
                     bool(body.get("shadows", False)),
+                    body.get("cached_mesh_hashes"),
+                    body.get("cached_texture_hashes"),
+                    bool(body.get("include_geometry", True)),
                 )
                 res["project"] = proj
                 return self._send_json(res)

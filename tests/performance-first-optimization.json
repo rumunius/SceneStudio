@@ -1,0 +1,96 @@
+{
+  "captured_at": "2026-12-10T10:57:52.312556+00:00",
+  "base_url": "http://127.0.0.1:8765",
+  "scene_id": "libero-1",
+  "init_state_id": 0,
+  "settle_steps": 35,
+  "cold_load": {
+    "elapsed_ms": 28722.9,
+    "response_bytes": 21703112,
+    "geom_count": 82,
+    "mesh_count": 67,
+    "texture_count": 13,
+    "camera_names": [
+      "agentview",
+      "robot0_eye_in_hand"
+    ],
+    "item_count": 7
+  },
+  "warm_load": {
+    "runs": [
+      {
+        "elapsed_ms": 12805.4,
+        "response_bytes": 21703112,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "elapsed_ms": 13008.2,
+        "response_bytes": 21703112,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "elapsed_ms": 12843.4,
+        "response_bytes": 21703112,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "median_ms": 12843.4,
+    "min_ms": 12805.4,
+    "max_ms": 13008.2
+  },
+  "manual_settle": {
+    "runs": [
+      {
+        "elapsed_ms": 733.4,
+        "response_bytes": 40500,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "elapsed_ms": 780.9,
+        "response_bytes": 40519,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "elapsed_ms": 776.0,
+        "response_bytes": 40490,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "median_ms": 776.0,
+    "min_ms": 733.4,
+    "max_ms": 780.9
+  }
+}

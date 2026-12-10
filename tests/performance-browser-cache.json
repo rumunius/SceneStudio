@@ -1,0 +1,140 @@
+{
+  "captured_at": "2026-12-10T11:44:48.985697+00:00",
+  "base_url": "http://127.0.0.1:8765",
+  "scene_id": "libero-1",
+  "init_state_id": 0,
+  "settle_steps": 35,
+  "cold_load": {
+    "elapsed_ms": 15101.3,
+    "response_bytes": 21703175,
+    "geom_count": 82,
+    "mesh_count": 67,
+    "texture_count": 13,
+    "camera_names": [
+      "agentview",
+      "robot0_eye_in_hand"
+    ],
+    "item_count": 7
+  },
+  "warm_load": {
+    "runs": [
+      {
+        "elapsed_ms": 7131.7,
+        "response_bytes": 21703175,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "median_ms": 7131.7,
+    "min_ms": 7131.7,
+    "max_ms": 7131.7
+  },
+  "manual_settle": {
+    "runs": [
+      {
+        "elapsed_ms": 799.6,
+        "response_bytes": 40500,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "median_ms": 799.6,
+    "min_ms": 799.6,
+    "max_ms": 799.6
+  },
+  "public_switch_sequence": {
+    "sequence": [
+      "libero-1",
+      "libero-2",
+      "libero-1"
+    ],
+    "measured_visits": [
+      {
+        "run": 1,
+        "scene_id": "libero-2",
+        "elapsed_ms": 10986.7,
+        "response_bytes": 24756271,
+        "geom_count": 67,
+        "mesh_count": 59,
+        "texture_count": 9,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      {
+        "run": 1,
+        "scene_id": "libero-1",
+        "elapsed_ms": 7831.3,
+        "response_bytes": 21703175,
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    ],
+    "scene_shapes": {
+      "libero-1": {
+        "geom_count": 82,
+        "mesh_count": 67,
+        "texture_count": 13,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      },
+      "libero-2": {
+        "geom_count": 67,
+        "mesh_count": 59,
+        "texture_count": 9,
+        "camera_names": [
+          "agentview",
+          "robot0_eye_in_hand"
+        ],
+        "item_count": 7
+      }
+    }
+  },
+  "public_custom_public_transition": {
+    "custom_build": {
+      "elapsed_ms": 11678.7,
+      "response_bytes": 21703754,
+      "geom_count": 82
+    },
+    "return_to_cached_public": {
+      "elapsed_ms": 6795.5,
+      "response_bytes": 21703175,
+      "geom_count": 82,
+      "mesh_count": 67,
+      "texture_count": 13,
+      "camera_names": [
+        "agentview",
+        "robot0_eye_in_hand"
+      ],
+      "item_count": 7
+    }
+  },
+  "browser_geometry_cache_api": {
+    "full_response_bytes": 24756271,
+    "cache_hit_response_bytes": 45455,
+    "response_bytes_reduction_percent": 99.8,
+    "cache_hit_elapsed_ms": 4959.7,
+    "geometry_key": "libero_object:0",
+    "item_count": 7
+  }
+}
