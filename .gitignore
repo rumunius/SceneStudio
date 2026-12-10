@@ -1,0 +1,22 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local custom scenes & exported packs (keep repo clean of private/draft tasks)
+projects/*.json
+custom-scene-pack/
+exports/
+*.bddl
+*.npy
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.tmp

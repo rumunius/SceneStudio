@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LIBERO Scene Studio — 交互检视与可视化出题器</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <strong>LIBERO Scene Studio</strong>
+      <span id="mode-badge" class="badge">未加载</span>
+      <span id="save-status" class="save-pill">就绪</span>
+    </div>
+
+    <div class="toolbar-group">
+      <button id="btn-open-projects" class="btn">📂 题目管理</button>
+      <button id="btn-new-level-modal" class="btn btn-accent">✨ 新建原创题</button>
+      <label id="init-state-wrap" class="inline-label">Init#
+        <input id="init-state-input" type="number" min="0" max="49" value="0" />
+      </label>
+    </div>
+
+    <div class="toolbar-group play-controls">
+      <label class="toggle-chip driver-mode-chip" title="勾选后进入试玩自动进入禅模式：隐藏 3D 视口与编辑界面，居中放大 128×128 双目选手视窗并启用键盘快捷键">
+        <input id="chk-driver-mode" type="checkbox" /> 🥽 驾驶员模式
+      </label>
+      <button id="btn-play-start" class="btn btn-play">▶ 试玩 (Play)</button>
+      <button id="btn-play-reset" class="btn btn-warn hidden" title="瞬间恢复到进入试玩时的初始状态">↺ 重开本局</button>
+      <button id="btn-play-stop" class="btn btn-danger hidden" title="退出试玩并还原所有物品与机械臂">■ 退出并还原</button>
+    </div>
+
+    <div class="toolbar-group" id="edit-toolbar">
+      <button id="btn-save-project" class="btn btn-save" title="手动保存当前原创题 (Ctrl+S)">💾 保存</button>
+      <button id="btn-undo" class="btn" title="撤销 (Ctrl+Z)" disabled>↶</button>
+      <button id="btn-redo" class="btn" title="重做 (Ctrl+Y)" disabled>↷</button>
+      <button id="btn-tool-translate" class="btn active" title="XYZ 移动手柄 (W)">✥ 移动 (W)</button>
+      <button id="btn-tool-rotate" class="btn" title="XYZ 旋转手柄 (E)">↻ 旋转 (E)</button>
+      <button id="btn-tool-space" class="btn" title="切换世界/局部坐标系">🌐 世界</button>
+      <button id="btn-settle" class="btn btn-accent" title="运行真实 MuJoCo 重力落稳">⚡ 物理落稳</button>
+      <button id="btn-hd-modal" class="btn">📷 高清实拍</button>
+      <button id="btn-export-modal" class="btn btn-success">📦 导出私题包</button>
+    </div>
+  </header>
+
+  <!-- Driver Zen Mode Header (visible only in play-mode + driver-mode) -->
+  <section id="driver-header" class="driver-header" aria-label="驾驶员模式任务与目标状态">
+    <div class="driver-header-top">
+      <div class="driver-meta">
+        <span class="driver-pill">🥽 驾驶员模式</span>
+        <span class="driver-res-pill mono notranslate" translate="no">128 × 128 · AGENT VIEWPORT</span>
+        <span id="driver-project-label" class="driver-project-label">-</span>
+      </div>
+      <div class="driver-actions">
+        <button id="btn-driver-reset" class="btn btn-warn" title="瞬间恢复到进入试玩时的初始状态">↺ 重开本局</button>
+        <button id="btn-driver-exit-zen" class="btn" title="退出驾驶员禅模式并恢复 3D 编辑器视角 (Esc)">👁 退出驾驶员视图 (Esc)</button>
+        <button id="btn-driver-stop" class="btn btn-danger" title="退出试玩并还原所有物品与机械臂">■ 退出并还原</button>
+      </div>
+    </div>
+    <div class="driver-prompt-row notranslate" translate="no">
+      <span class="driver-prompt-tag">PROMPT</span>
+      <div id="driver-prompt" class="driver-prompt-text">-</div>
+    </div>
+    <div id="driver-goals" class="driver-goals-row notranslate" translate="no"></div>
+  </section>
+
+  <main class="studio-grid">
+    <!-- Left Panel: Projects, Hierarchy & Assets -->
+    <aside class="panel left-panel">
+      <div class="tabs tabs-3">
+        <button class="tab active" data-tab="projects">题目</button>
+        <button class="tab" data-tab="hierarchy">层级</button>
+        <button class="tab" data-tab="assets">资产 (38)</button>
+      </div>
+
+      <div id="tab-projects" class="tab-content active">
+        <div class="section flex-grow">
+          <div class="section-title">
+            <span>我的原创题 (自动保存)</span>
+            <button id="btn-proj-new" class="btn btn-xs btn-accent">+ 新建</button>
+          </div>
+          <div id="custom-projects-list" class="project-list"></div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">
+            <span>官方公开题 (只读)</span>
+            <span class="muted">3</span>
+          </div>
+          <div id="public-projects-list" class="project-list"></div>
+        </div>
+      </div>
+
+      <div id="tab-hierarchy" class="tab-content">
+        <div class="section">
+          <div class="section-title">舞台场景 (Arena)</div>
+          <div class="row">
+            <select id="arena-select"></select>
+            <button id="btn-new-empty" class="btn btn-sm" title="清空物品开始全新原创场景">新建空白</button>
+          </div>
+        </div>
+
+        <div class="section flex-grow">
+          <div class="section-title">
+            <span>场景物品</span>
+            <span id="item-count" class="muted">0</span>
+          </div>
+          <div id="hierarchy-list" class="list"></div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">可动家具关节 (抽屉/门/旋钮)</div>
+          <div id="joints-list" class="joints-list">
+            <div class="muted small">当前场景无外部可动关节</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-assets" class="tab-content">
+        <div class="section">
+          <input id="asset-search" type="text" placeholder="搜索资产名称或英文名..." />
+          <div class="chip-row" id="asset-category-chips">
+            <button class="chip active" data-cat="all">全部</button>
+            <button class="chip" data-cat="furniture">家具</button>
+            <button class="chip" data-cat="container">容器</button>
+            <button class="chip" data-cat="food">食品</button>
+            <button class="chip" data-cat="misc">杂物</button>
+          </div>
+        </div>
+        <div id="asset-grid" class="asset-grid"></div>
+      </div>
+    </aside>
+
+    <!-- Center: 3D Three.js Viewport -->
+    <section class="viewport-wrap">
+      <div id="viewport"></div>
+      <div id="labels-layer"></div>
+
+      <div class="viewport-hud top-left">
+        <label class="toggle-chip"><input id="chk-labels" type="checkbox" checked /> 物体标签</label>
+        <label class="toggle-chip"><input id="chk-robot" type="checkbox" checked /> 显示机械臂</label>
+        <label class="toggle-chip"><input id="chk-shadows" type="checkbox" checked /> 3D 阴影</label>
+      </div>
+
+      <div class="viewport-hud top-right notranslate" id="goal-hud" translate="no">
+        <div class="goal-pill">等待加载场景...</div>
+      </div>
+
+      <div class="viewport-hud bottom-left">
+        <span id="hud-hint">左键旋转 · 右键平移 · 滚轮缩放 · 点击物品拖放 · W 移动 / E 旋转</span>
+      </div>
+    </section>
+
+    <!-- Right Panel: Live Cameras, Inspector, Goals, Teleop -->
+    <aside class="panel right-panel">
+      <div class="section" id="camera-section">
+        <div class="section-title">
+          <span>比赛真实双机位 (MuJoCo)</span>
+          <label class="small muted"><input id="chk-pixel-128" type="checkbox" /> 128px 选手视角</label>
+        </div>
+        <div class="cam-pair">
+          <figure>
+            <img id="cam-agentview" alt="agentview" />
+            <figcaption>agentview (外部相机)</figcaption>
+          </figure>
+          <figure>
+            <img id="cam-wrist" alt="wrist" />
+            <figcaption>eye_in_hand (腕部相机)</figcaption>
+          </figure>
+        </div>
+      </div>
+
+      <div class="section" id="inspector-section">
+        <div class="section-title">选中物体属性 (Inspector)</div>
+        <div id="inspector-empty" class="muted small">点击 3D 场景或左侧列表中的物品进行编辑</div>
+        <div id="inspector-body" class="hidden">
+          <div class="row between">
+            <strong id="insp-name">-</strong>
+            <span id="insp-kind" class="badge small">-</span>
+          </div>
+          <div class="grid-3">
+            <label>X <input id="insp-x" type="number" step="0.01" /></label>
+            <label>Y <input id="insp-y" type="number" step="0.01" /></label>
+            <label>Z <input id="insp-z" type="number" step="0.01" /></label>
+            <label>Roll° <input id="insp-roll" type="number" step="5" /></label>
+            <label>Pitch° <input id="insp-pitch" type="number" step="5" /></label>
+            <label>Yaw° <input id="insp-yaw" type="number" step="5" /></label>
+          </div>
+          <div class="row">
+            <button id="btn-snap-table" class="btn btn-sm">贴合桌面</button>
+            <button id="btn-dup-item" class="btn btn-sm">复制一份</button>
+            <button id="btn-del-item" class="btn btn-sm btn-danger">删除</button>
+          </div>
+          <div id="insp-place-box" style="margin-top:8px;">
+            <div class="small muted" style="margin-bottom:4px;">快速放入抽屉 / 容器（合上抽屉自动跟随）</div>
+            <div class="row">
+              <select id="insp-place-target"></select>
+              <button id="btn-place-in" class="btn btn-sm btn-accent">放入</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="section" id="goals-section">
+        <div class="section-title">
+          <span>任务指令与目标 (scoring v2)</span>
+          <button id="btn-add-goal" class="btn btn-xs">+ 目标</button>
+        </div>
+        <input id="instruction-input" type="text" placeholder="English instruction, e.g. put the ketchup in the top drawer" />
+        <div id="task-name-preview" class="mono muted small">task_name: -</div>
+        <div id="goals-editor" class="goals-editor"></div>
+      </div>
+
+      <div class="section" id="teleop-section">
+        <div class="section-title">
+          <span>机械臂手操试玩 <span id="precision-badge" class="badge small hidden" style="color:#ffe08a;border-color:#d29922;">🎯 屏息微调 ×0.25</span> <span id="alt-invert-badge" class="badge small hidden" style="color:#8be9fd;border-color:#38bdf8;">⇄ 已反转 WASD</span></span>
+          <div class="row" style="gap:8px;">
+            <label class="small driver-teleop-check" title="勾选后进入试玩自动开启驾驶员禅模式"><input id="chk-driver-mode-teleop" type="checkbox" /> 驾驶员模式</label>
+            <label class="small"><input id="chk-kbd-teleop" type="checkbox" checked /> 键盘控制</label>
+          </div>
+        </div>
+        <div id="teleop-locked-hint" class="muted small" style="margin-bottom:6px;">
+          当前为「编辑模式」。点击顶部 <strong>▶ 试玩 (Play)</strong> 进入试玩，退出时自动还原布局。
+        </div>
+        <div class="driver-hud-strip" id="driver-hud-strip">
+          <div class="driver-modifier-stack">
+            <div class="driver-shift-banner" id="driver-shift-banner">
+              <kbd>Shift</kbd> 按住屏息微调 ×0.25
+            </div>
+            <div class="driver-alt-banner" id="driver-alt-banner">
+              <kbd>Alt</kbd> 按住反转 WASD
+            </div>
+          </div>
+          <div class="driver-keymap-grid">
+            <span><kbd>WASD</kbd> 水平</span>
+            <span><kbd>R</kbd>/<kbd>F</kbd> 升降</span>
+            <span><kbd>Q</kbd>/<kbd>E</kbd> Yaw</span>
+            <span><kbd>↑↓←→</kbd> 姿态</span>
+            <span><kbd>Space</kbd> 夹爪</span>
+            <span><kbd>P</kbd> 落稳</span>
+          </div>
+        </div>
+        <div class="teleop-grid" id="teleop-controls">
+          <button class="btn btn-sm" data-wasd="1" data-act="0,-0.6,0,0,0,0">← +Y (A)</button>
+          <button class="btn btn-sm" data-wasd="1" data-act="-0.6,0,0,0,0,0">↑ +X (W)</button>
+          <button class="btn btn-sm" data-wasd="1" data-act="0,0.6,0,0,0,0">→ -Y (D)</button>
+          <button class="btn btn-sm" data-act="0,0,0.6,0,0,0">⬆ 上升 (R)</button>
+          <button class="btn btn-sm" data-wasd="1" data-act="0.6,0,0,0,0,0">↓ -X (S)</button>
+          <button class="btn btn-sm" data-act="0,0,-0.6,0,0,0">⬇ 下降 (F)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,0,0.6">↻ Yaw- (Q)</button>
+          <button class="btn btn-sm" id="btn-gripper-toggle">夹爪: 已张开</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,0,-0.6">↺ Yaw+ (E)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0.6,0,0">↶ 左滚 (←)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,0.6,0">⤵ 俯 Pitch (↑)</button>
+          <button class="btn btn-sm" data-act="0,0,0,-0.6,0,0">↷ 右滚 (→)</button>
+          <button class="btn btn-sm" id="btn-wait-step" title="保持当前位置与夹爪不变，推进 15 步观察物体落稳 (P)">⏸ 等待落稳 (P)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,-0.6,0">⤴ 仰 Pitch (↓)</button>
+          <span></span>
+        </div>
+        <div class="row between small muted teleop-telemetry" style="margin-top:6px;">
+          <span id="robot-eef-text">EEF: -</span>
+          <span id="step-count-text">Steps: 0</span>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- New Level Modal -->
+  <div id="new-level-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <strong>✨ 新建原创关卡（独立于官方三题）</strong>
+        <button class="btn btn-sm" data-close="new-level-modal">关闭</button>
+      </div>
+      <div class="form-grid">
+        <label>选择舞台 (Arena)
+          <select id="new-arena-select"></select>
+        </label>
+        <label>起步模板
+          <select id="new-template-select">
+            <option value="minimal">极简空白（仅 1 个占位盘子，可删）</option>
+            <option value="drawer">厨房难题模板（三层木柜 + 干扰物）</option>
+            <option value="microwave">微波炉难题模板（微波炉 + 碗罐）</option>
+            <option value="basket">双目标模板（收纳篮 + 托盘 + 多物体）</option>
+          </select>
+        </label>
+        <label>中文关卡名称
+          <input id="new-label-input" type="text" value="原创难题 1" />
+        </label>
+        <label>英文任务指令 (可稍后修改)
+          <input id="new-instr-input" type="text" value="pick up the ketchup and place it on the plate" />
+        </label>
+      </div>
+      <div class="row" style="margin-top:14px;">
+        <button id="btn-create-level" class="btn btn-accent" style="flex:1;">创建并进入 3D 编辑</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Single Asset Textured Preview Modal -->
+  <div id="asset-preview-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="modal-header">
+        <strong id="ap-title">资产实拍预览</strong>
+        <button class="btn btn-sm" data-close="asset-preview-modal">关闭</button>
+      </div>
+      <div class="row between small muted" style="margin-bottom:8px;">
+        <span id="ap-meta">-</span>
+        <span id="ap-regions">-</span>
+      </div>
+      <div class="cam-pair" style="margin-bottom:12px;">
+        <figure>
+          <img id="ap-front-img" alt="frontview" />
+          <figcaption>正面近景 (frontview · 真实贴图)</figcaption>
+        </figure>
+        <figure>
+          <img id="ap-agent-img" alt="agentview" />
+          <figcaption>比赛视角 (agentview · 真实比例)</figcaption>
+        </figure>
+      </div>
+      <div class="row">
+        <button id="btn-ap-add" class="btn btn-accent" style="flex:1;">+ 添加此资产到当前场景</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- HD Camera Modal -->
+  <div id="hd-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="modal-header">
+        <strong>高清 MuJoCo 实拍视角</strong>
+        <button class="btn btn-sm" data-close="hd-modal">关闭</button>
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <select id="hd-cam-select"></select>
+        <select id="hd-size-select">
+          <option value="512">512 × 512</option>
+          <option value="640" selected>640 × 640</option>
+          <option value="768">768 × 768</option>
+        </select>
+        <button id="btn-render-hd" class="btn btn-accent">刷新高清图</button>
+      </div>
+      <div class="hd-preview-box">
+        <img id="hd-img" alt="HD render" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Export Pack Modal -->
+  <div id="export-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <strong>导出并校验官方私题包 (uestc-libero-scenes)</strong>
+        <button class="btn btn-sm" data-close="export-modal">关闭</button>
+      </div>
+      <div class="form-grid">
+        <label>Asset ID (英文/数字/短横线)
+          <input id="exp-asset-id" type="text" value="custom-hard-1" />
+        </label>
+        <label>中文题目名称 (label)
+          <input id="exp-label" type="text" value="原创难题 1" />
+        </label>
+        <label>兼容基座 (suite / task_id)
+          <select id="exp-base"></select>
+        </label>
+        <label>导出目录 (相对工作区)
+          <input id="exp-pack-dir" type="text" value="custom-scene-pack" />
+        </label>
+        <label>最大步数 (max_steps)
+          <input id="exp-max-steps" type="number" value="800" min="1" />
+        </label>
+        <label>参考步数 (reference_steps，逗号分隔)
+          <input id="exp-ref-steps" type="text" value="700" />
+        </label>
+        <label>随机种子 (seed)
+          <input id="exp-seed" type="number" value="101" />
+        </label>
+        <div class="row" style="align-items:center; gap:8px;">
+          <button id="btn-capture-state" class="btn btn-sm">+ 追加当前状态到 .npy</button>
+          <span id="exp-states-count" class="small muted">已保存: 1 组</span>
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:12px;">
+        <button id="btn-do-export" class="btn btn-success" style="flex:1;">导出并运行官方代码校验</button>
+      </div>
+
+      <pre id="export-result" class="code-box hidden"></pre>
+    </div>
+  </div>
+
+  <div id="loading-overlay" class="loading-overlay hidden">
+    <div class="spinner"></div>
+    <div id="loading-text">正在加载 MuJoCo 环境...</div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
