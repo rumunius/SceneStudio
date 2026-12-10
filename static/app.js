@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import {
+  GAMEPAD_PRESETS,
+  GAMEPAD_SHARED_ROWS,
+  GAMEPAD_SPEED_STEPS,
+  GamepadTeleopManager,
+} from '/gamepad.js';
 
 // Match MuJoCo Z-up coordinate system natively (zero axis swapping!)
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
@@ -506,8 +512,24 @@ function syncDriverModeCheckboxes(checked) {
 function updateCameraCaptions(isDriver) {
   const caps = document.querySelectorAll('#camera-section .cam-pair figcaption');
   if (caps.length >= 2) {
-    caps[0].textContent = isDriver ? 'AGENTVIEW · 外部视角 (128×128)' : 'agentview (外部相机)';
-    caps[1].textContent = isDriver ? 'EYE-IN-HAND · 腕部视角 (128×128)' : 'eye_in_hand (腕部相机)';
+    if (!isDriver) {
+      caps[0].textContent = 'agentview (外部相机)';
+      caps[1].textContent = 'eye_in_hand (腕部相机)';
+      return;
+    }
+    const gpOn = Boolean(gamepadMgr?.connected && gamepadMgr?.settings?.enabled);
+    const frame = gpOn ? gamepadMgr.getEffectiveControlFrame() : null;
+    const isOW = gpOn && gamepadMgr.settings.preset === 'outer_wilds';
+    caps[0].textContent = frame === 'world'
+      ? (isOW ? 'AGENTVIEW · 外部视角 (128×128) · 着陆视角' : 'AGENTVIEW · 外部视角 (128×128) · 操控对齐')
+      : 'AGENTVIEW · 外部视角 (128×128)';
+    caps[1].textContent = frame === 'wrist_cockpit'
+      ? 'EYE-IN-HAND · 腕部视角 (128×128) · 🚀 飞船驾驶舱'
+      : frame === 'wrist_horiz'
+        ? 'EYE-IN-HAND · 腕部视角 (128×128) · 水平随动'
+        : frame === 'wrist_3d'
+          ? 'EYE-IN-HAND · 腕部视角 (128×128) · 3D 飞行'
+          : 'EYE-IN-HAND · 腕部视角 (128×128)';
   }
 }
 
@@ -668,6 +690,7 @@ function setDriverModeActive(active, { refreshCameras = false } = {}) {
   } else if (next) {
     renderDriverHeader();
   }
+  syncGamepadCockpitUI();
 }
 
 function syncPlayModeUI(isPlay) {
@@ -1786,15 +1809,48 @@ function computeTeleopPayload() {
       vec[i] += teleopCtrl.pointerAct[i] * pSign;
     }
   }
+  const hasKbdOrPtr = vec.some((v) => v !== 0) || teleopCtrl.keys.has('c') || teleopCtrl.pointerWait;
+
+  const gpActive = Boolean(gamepadMgr?.connected && gamepadMgr?.settings?.enabled);
+  const gpOut = gpActive ? gamepadMgr.output : null;
+  const hasGp = Boolean(gpOut && (gpOut.hasMotion || gpOut.wait || gpOut.levelEef));
+
+  let speedScale = teleopCtrl.shift ? 0.25 : 1.0;
+  let controlFrame = 'world';
+  let levelEef = false;
+
+  if (hasGp && !hasKbdOrPtr) {
+    for (let i = 0; i < 3; i++) {
+      vec[i] = gpOut.pos[i];
+      vec[i + 3] = gpOut.rot[i];
+    }
+    speedScale = gpOut.speedScale;
+    controlFrame = gpOut.controlFrame;
+    levelEef = Boolean(gpOut.levelEef);
+  } else if (hasGp && hasKbdOrPtr) {
+    for (let i = 0; i < 3; i++) {
+      vec[i] += gpOut.pos[i];
+      vec[i + 3] += gpOut.rot[i];
+    }
+    speedScale = Math.min(speedScale, gpOut.speedScale);
+    levelEef = Boolean(gpOut.levelEef);
+  } else if (gpActive) {
+    speedScale = gpOut.speedScale;
+    controlFrame = gpOut.controlFrame;
+  }
+
   // LIBERO box-bounded per-axis clamp [-1, 1] (no diagonal L2 normalization)
   for (let i = 0; i < 6; i++) {
     vec[i] = Math.max(-1, Math.min(1, vec[i]));
   }
-  const wait = teleopCtrl.keys.has('c') || teleopCtrl.pointerWait;
+  const wait = teleopCtrl.keys.has('c') || teleopCtrl.pointerWait || Boolean(gpOut?.wait);
   return {
     pos: vec.slice(0, 3),
     rot: vec.slice(3, 6),
-    shift: Boolean(teleopCtrl.shift),
+    shift: Boolean(teleopCtrl.shift || gpOut?.precisionActive),
+    speed_scale: speedScale,
+    control_frame: controlFrame,
+    level_eef: levelEef,
     gripper: state.gripperClosed ? 1.0 : -1.0,
     wait,
     cam_size: getDesiredCamSize(),
@@ -1807,7 +1863,7 @@ function sendTeleopInput(force = false) {
   if (!state.playMode || state.busy || !state.sceneData) return;
   const payload = computeTeleopPayload();
   const sig = JSON.stringify(payload);
-  const hasContinuous = payload.wait || payload.pos.some((v) => v !== 0) || payload.rot.some((v) => v !== 0);
+  const hasContinuous = payload.wait || payload.level_eef || payload.pos.some((v) => v !== 0) || payload.rot.some((v) => v !== 0);
 
   if (force || sig !== teleopCtrl.lastSig) {
     teleopCtrl.lastSig = sig;
@@ -1826,7 +1882,7 @@ function sendTeleopInput(force = false) {
         return;
       }
       const p = computeTeleopPayload();
-      const active = p.wait || p.pos.some((v) => v !== 0) || p.rot.some((v) => v !== 0);
+      const active = p.wait || p.level_eef || p.pos.some((v) => v !== 0) || p.rot.some((v) => v !== 0);
       if (!active) {
         clearInterval(teleopCtrl.heartbeatTimer);
         teleopCtrl.heartbeatTimer = null;
@@ -1852,6 +1908,7 @@ function clearTeleopInput({ sendZero = true } = {}) {
   teleopCtrl.shift = false;
   teleopCtrl.alt = false;
   teleopCtrl.lastSig = '';
+  if (gamepadMgr) gamepadMgr.resetMotionState(false);
   if (teleopCtrl.heartbeatTimer) {
     clearInterval(teleopCtrl.heartbeatTimer);
     teleopCtrl.heartbeatTimer = null;
@@ -1928,6 +1985,7 @@ function applyTeleopFrame(frame) {
       renderDriverHeader();
     }
   }
+  gamepadMgr?.onServerFrame(frame);
 }
 
 function connectTeleopStream() {
@@ -1953,7 +2011,9 @@ function disconnectTeleopStream() {
 
 async function performPlayHistory(action) {
   if (!state.playMode || state.busy || !state.sceneData) return;
-  if (teleopCtrl.keys.size > 0 || teleopCtrl.pointerAct || teleopCtrl.pointerWait || state.teleopState === 'moving' || state.teleopState === 'wait') {
+  const gpBusy = Boolean(gamepadMgr?.output?.hasMotion || gamepadMgr?.output?.wait || gamepadMgr?.output?.levelEef);
+  if (teleopCtrl.keys.size > 0 || teleopCtrl.pointerAct || teleopCtrl.pointerWait || gpBusy || state.teleopState === 'moving' || state.teleopState === 'wait') {
+    gamepadMgr?.triggerFeedback('historyBlocked');
     showToast('请先松手停表后再撤回 / 重做');
     return;
   }
@@ -1965,6 +2025,7 @@ async function performPlayHistory(action) {
     const res = await api(endpoint, { cam_size: getDesiredCamSize() });
     if (res.noop) {
       updatePlayHistoryButtons(res.play_history);
+      gamepadMgr?.triggerFeedback('historyBlocked');
       if (res.reason === 'moving') {
         showToast('请先松手停表后再撤回 / 重做');
       } else {
@@ -1979,6 +2040,8 @@ async function performPlayHistory(action) {
     applyStateUpdate(res);
     updateTeleopStatePill('paused');
     teleopCtrl.lastSig = '';
+    gamepadMgr?.resetSessionFeedback();
+    gamepadMgr?.triggerFeedback('historyTick');
     const hist = res.play_history || {};
     if (action === 'undo') {
       showToast(`↶ 已撤回至 Step ${res.step_count ?? 0}（还可撤回 ${hist.undo_count ?? 0} 步）`);
@@ -2108,8 +2171,10 @@ document.getElementById('btn-play-start').addEventListener('click', async () => 
     const res = await api('/api/play/start', { cam_size: camSize });
     state.gripperClosed = false;
     syncGripperButton();
+    gamepadMgr?.resetSessionFeedback();
     document.getElementById('teleop-replay-status')?.classList.add('hidden');
     applyStateUpdate(res);
+    syncGamepadCockpitUI();
     sendTeleopInput(true);
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
       document.activeElement.blur();
@@ -2132,9 +2197,11 @@ document.getElementById('btn-play-reset').addEventListener('click', async () => 
     const res = await api('/api/play/reset', { cam_size: getDesiredCamSize() });
     state.gripperClosed = false;
     syncGripperButton();
+    gamepadMgr?.resetSessionFeedback();
     document.getElementById('teleop-replay-status')?.classList.add('hidden');
     applyStateUpdate(res);
     updateTeleopStatePill('paused');
+    syncGamepadCockpitUI();
     sendTeleopInput(true);
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
       document.activeElement.blur();
@@ -2659,6 +2726,7 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (isTextEditingElement(document.activeElement)) return;
+  if (document.getElementById('gamepad-settings-dialog')?.open) return;
   if (state.playMode && state.driverModeActive && e.key === 'Escape') {
     e.preventDefault();
     syncDriverModeCheckboxes(false);
@@ -2842,10 +2910,334 @@ document.getElementById('btn-do-export').addEventListener('click', async () => {
   }
 });
 
+// --- Xbox / XInput Gamepad Integration & Settings Dialog ---
+const gpDialog = document.getElementById('gamepad-settings-dialog');
+
+function isAnyModalOpen() {
+  if (gpDialog?.open) return true;
+  return Boolean(document.querySelector('.modal:not(.hidden)'));
+}
+
+const gamepadMgr = new GamepadTeleopManager({
+  onConnectionChange: (connected, deviceName) => {
+    syncGamepadCockpitUI();
+    syncGamepadDialogUI();
+    if (connected) {
+      showToast(`🎮 已连接手柄：${deviceName.split('(')[0].trim() || 'Xbox / XInput'}`);
+    } else {
+      showToast('🎮 手柄已断开连接');
+    }
+  },
+  onMotionUpdate: (force) => {
+    sendTeleopInput(Boolean(force));
+  },
+  onToggleGripper: () => {
+    if (!state.playMode || state.busy || !state.sceneData) return state.gripperClosed;
+    state.gripperClosed = !state.gripperClosed;
+    syncGripperButton();
+    sendTeleopInput(true);
+    return state.gripperClosed;
+  },
+  onHistory: (action) => {
+    performPlayHistory(action);
+  },
+  onToggleDriverMode: () => {
+    if (!state.playMode || state.busy) return;
+    const next = !state.driverModeActive;
+    syncDriverModeCheckboxes(next);
+    setDriverModeActive(next, { refreshCameras: true });
+    showToast(next
+      ? '🎮 已切换至驾驶员双目模式（128×128）'
+      : '🎮 已退出驾驶员视图，恢复 3D 视口');
+  },
+  onResetEpisode: () => {
+    if (state.playMode && !state.busy) {
+      document.getElementById('btn-play-reset')?.click();
+    }
+  },
+  onSaveReplay: () => {
+    if (state.playMode && !state.busy) {
+      saveCurrentReplay();
+    }
+  },
+  onResetProgress: (progress) => {
+    const wrap = document.getElementById('gp-reset-progress-wrap');
+    const bar = document.getElementById('gp-reset-progress');
+    if (!wrap || !bar) return;
+    const active = progress > 0.02;
+    wrap.classList.toggle('hidden', !active);
+    bar.value = Math.round(progress * 100);
+  },
+  onHudUpdate: () => {
+    syncGamepadCockpitUI();
+  },
+  onPreviewUpdate: (preview) => {
+    renderGamepadLivePreview(preview);
+  },
+});
+
+function syncGamepadCockpitUI() {
+  const active = Boolean(gamepadMgr.connected && gamepadMgr.settings.enabled);
+  const frame = gamepadMgr.getEffectiveControlFrame();
+
+  document.body.classList.toggle('gamepad-active', active);
+  if (active) {
+    document.body.dataset.gpFrame = frame;
+  } else {
+    delete document.body.dataset.gpFrame;
+  }
+
+  for (const id of ['btn-gamepad-settings', 'btn-driver-gamepad']) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.classList.toggle('connected', gamepadMgr.connected);
+    btn.textContent = gamepadMgr.connected
+      ? (gamepadMgr.settings.enabled ? '🎮 已连接' : '🎮 已停用')
+      : '🎮 手柄';
+  }
+
+  const presetMeta = GAMEPAD_PRESETS[gamepadMgr.settings.preset] || GAMEPAD_PRESETS.paddle_pro;
+  const presetPill = document.getElementById('gp-pill-preset');
+  if (presetPill) presetPill.textContent = `🎮 ${presetMeta.shortName}`;
+
+  const framePill = document.getElementById('gp-pill-frame');
+  if (framePill) {
+    framePill.classList.remove('frame-world', 'frame-wrist-horiz', 'frame-wrist-3d', 'frame-wrist-cockpit');
+    if (frame === 'wrist_cockpit') {
+      framePill.classList.add('frame-wrist-cockpit');
+      framePill.textContent = '🚀 右屏驾驶舱';
+    } else if (frame === 'wrist_horiz') {
+      framePill.classList.add('frame-wrist-horiz');
+      framePill.textContent = '→ 右屏水平随动';
+    } else if (frame === 'wrist_3d') {
+      framePill.classList.add('frame-wrist-3d');
+      framePill.textContent = '→ 右屏 3D 飞行';
+    } else {
+      framePill.classList.add('frame-world');
+      framePill.textContent = gamepadMgr.settings.preset === 'outer_wilds' ? '← 左屏着陆视角' : '← 左屏外部系';
+    }
+  }
+
+  const speedPill = document.getElementById('gp-pill-speed');
+  if (speedPill) {
+    const prec = gamepadMgr.precisionLocked || gamepadMgr.precisionMomentary;
+    const eff = gamepadMgr.getEffectiveSpeedScale();
+    speedPill.classList.toggle('precision-on', prec);
+    speedPill.textContent = prec
+      ? `🎯 屏息 ×${eff.toFixed(2)}`
+      : `⚡ 速度 ×${eff.toFixed(2)}`;
+  }
+
+  const alertPill = document.getElementById('gp-pill-alert');
+  if (alertPill) {
+    if (gamepadMgr.output.levelEef) {
+      alertPill.textContent = '📐 垂直回正中';
+      alertPill.classList.remove('hidden');
+    } else if (gamepadMgr.rollLayerActive) {
+      alertPill.textContent = gamepadMgr.settings.preset === 'outer_wilds' ? '↻ Roll 模式' : '↻ Roll 模拟层';
+      alertPill.classList.remove('hidden');
+    } else {
+      alertPill.classList.add('hidden');
+    }
+  }
+
+  if (state.driverModeActive) {
+    updateCameraCaptions(true);
+  }
+}
+
+function renderGamepadPresetCards() {
+  const container = document.getElementById('gp-preset-cards');
+  if (!container) return;
+  const cur = gamepadMgr.settings.preset;
+  container.innerHTML = Object.values(GAMEPAD_PRESETS).map((p) => `
+    <label class="gp-preset-card ${p.id === cur ? 'selected' : ''}">
+      <div class="gp-preset-card-top">
+        <input type="radio" name="gp-preset" value="${p.id}" ${p.id === cur ? 'checked' : ''} />
+        <span>${p.name}</span>
+      </div>
+      <div class="gp-preset-card-desc">${p.summary}</div>
+    </label>
+  `).join('');
+
+  container.querySelectorAll('input[name="gp-preset"]').forEach((radio) => {
+    radio.addEventListener('change', (e) => {
+      if (!e.target.checked) return;
+      gamepadMgr.updateSettings({ preset: e.target.value });
+      syncGamepadDialogUI();
+    });
+  });
+}
+
+function renderGamepadKeymapTable() {
+  const el = document.getElementById('gp-keymap-preview');
+  if (!el) return;
+  const preset = GAMEPAD_PRESETS[gamepadMgr.settings.preset] || GAMEPAD_PRESETS.paddle_pro;
+  const axisHtml = preset.rows.map(([k, v]) => `
+    <div class="gp-keymap-row"><span class="gp-keymap-key">${k}</span><span>${v}</span></div>
+  `).join('');
+  const sharedHtml = GAMEPAD_SHARED_ROWS.map(([k, v]) => `
+    <div class="gp-keymap-row"><span class="gp-keymap-key">${k}</span><span>${v}</span></div>
+  `).join('');
+  el.innerHTML = `${axisHtml}<hr class="gp-keymap-sep" />${sharedHtml}`;
+}
+
+function syncGamepadDialogUI() {
+  const s = gamepadMgr.settings;
+  const badge = document.getElementById('gp-dlg-conn-badge');
+  const devName = document.getElementById('gp-dlg-device-name');
+  if (badge) {
+    badge.textContent = gamepadMgr.connected ? '已连接' : '未连接';
+    badge.style.color = gamepadMgr.connected ? '#8ef5a4' : '';
+    badge.style.borderColor = gamepadMgr.connected ? 'var(--success)' : '';
+  }
+  if (devName) {
+    if (gamepadMgr.connected) {
+      const rumbleHint = gamepadMgr.supportsRumble ? '支持双马达震动' : '当前浏览器不支持震动 API';
+      devName.textContent = `${gamepadMgr.gamepadId} · ${rumbleHint}`;
+    } else {
+      devName.textContent = '插入或蓝牙连接 Xbox / XInput 手柄后，轻按任意键唤醒';
+    }
+  }
+
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.value = String(val);
+  };
+  const setChk = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.checked = Boolean(val);
+  };
+
+  setChk('gp-set-enabled', s.enabled);
+  setVal('gp-set-rumble', s.rumbleLevel);
+  setVal('gp-set-base-speed', s.baseSpeedIdx);
+  const dzPct = Math.round(s.deadzone * 100);
+  setVal('gp-set-deadzone', dzPct);
+  const dzLabel = document.getElementById('gp-deadzone-val');
+  if (dzLabel) dzLabel.textContent = `${dzPct}%`;
+  setChk('gp-set-squircle', s.squircle);
+  setChk('gp-set-invert-z', s.invertZ);
+  setChk('gp-set-invert-pitch', s.invertPitch);
+  setVal('gp-set-lb-role', s.paddleLbRole);
+
+  const lbRoleWrap = document.getElementById('gp-lb-role-wrap');
+  if (lbRoleWrap) lbRoleWrap.classList.toggle('hidden', s.preset !== 'paddle_pro');
+
+  const testBtn = document.getElementById('btn-gp-test-rumble');
+  if (testBtn) testBtn.disabled = !gamepadMgr.connected || !gamepadMgr.supportsRumble;
+
+  renderGamepadPresetCards();
+  renderGamepadKeymapTable();
+}
+
+function renderGamepadLivePreview(preview) {
+  if (!gpDialog?.open) return;
+  const moveDot = (id, x, y) => {
+    const dot = document.getElementById(id);
+    if (!dot) return;
+    dot.style.left = `${50 + x * 38}%`;
+    dot.style.top = `${50 + y * 38}%`;
+  };
+  moveDot('gp-dot-ls', preview.ls[0], preview.ls[1]);
+  moveDot('gp-dot-rs', preview.rs[0], preview.rs[1]);
+  const ltBar = document.getElementById('gp-bar-lt');
+  const rtBar = document.getElementById('gp-bar-rt');
+  if (ltBar) ltBar.value = Math.round(preview.lt * 100);
+  if (rtBar) rtBar.value = Math.round(preview.rt * 100);
+  document.getElementById('gp-ind-lb')?.classList.toggle('active', Boolean(preview.lb));
+  document.getElementById('gp-ind-rb')?.classList.toggle('active', Boolean(preview.rb));
+}
+
+function openGamepadSettingsDialog() {
+  if (!gpDialog) return;
+  clearTeleopInput({ sendZero: true });
+  syncGamepadDialogUI();
+  if (!gpDialog.open) gpDialog.showModal();
+}
+
+for (const id of ['btn-gamepad-settings', 'btn-driver-gamepad', 'gp-pill-preset']) {
+  document.getElementById(id)?.addEventListener('click', openGamepadSettingsDialog);
+}
+
+document.getElementById('btn-gp-dlg-close')?.addEventListener('click', () => {
+  gpDialog?.close();
+});
+
+// Fallback light-dismiss for browsers without native <dialog closedby="any">
+if (gpDialog && !('closedBy' in HTMLDialogElement.prototype)) {
+  const isOutside = (e) => {
+    const r = gpDialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  gpDialog.addEventListener('pointerdown', (e) => { pressedOutside = isOutside(e); });
+  gpDialog.addEventListener('pointerup', (e) => {
+    if (pressedOutside && isOutside(e)) gpDialog.close();
+  });
+}
+
+gpDialog?.addEventListener('close', () => {
+  gpDialog.returnValue = '';
+  syncGamepadCockpitUI();
+  if (state.playMode) sendTeleopInput(true);
+});
+
+document.getElementById('gp-set-enabled')?.addEventListener('change', (e) => {
+  gamepadMgr.updateSettings({ enabled: e.target.checked });
+  syncGamepadDialogUI();
+});
+document.getElementById('gp-set-rumble')?.addEventListener('change', (e) => {
+  gamepadMgr.updateSettings({ rumbleLevel: e.target.value });
+  if (e.target.value !== 'off' && gamepadMgr.connected) gamepadMgr.triggerFeedback('precisionToggle');
+});
+document.getElementById('gp-set-base-speed')?.addEventListener('change', (e) => {
+  gamepadMgr.updateSettings({ baseSpeedIdx: Number(e.target.value) });
+});
+document.getElementById('gp-set-deadzone')?.addEventListener('input', (e) => {
+  const pct = Number(e.target.value);
+  const lbl = document.getElementById('gp-deadzone-val');
+  if (lbl) lbl.textContent = `${pct}%`;
+  gamepadMgr.updateSettings({ deadzone: pct / 100 });
+});
+document.getElementById('gp-set-squircle')?.addEventListener('change', (e) => {
+  gamepadMgr.updateSettings({ squircle: e.target.checked });
+});
+document.getElementById('gp-set-invert-z')?.addEventListener('change', (e) => {
+  gamepadMgr.updateSettings({ invertZ: e.target.checked });
+});
+document.getElementById('gp-set-invert-pitch')?.addEventListener('change', (e) => {
+  gamepadMgr.updateSettings({ invertPitch: e.target.checked });
+});
+document.getElementById('gp-set-lb-role')?.addEventListener('change', (e) => {
+  gamepadMgr.updateSettings({ paddleLbRole: e.target.value });
+});
+document.getElementById('btn-gp-test-rumble')?.addEventListener('click', () => {
+  gamepadMgr.testRumble();
+});
+document.getElementById('btn-gp-calibrate')?.addEventListener('click', () => {
+  const ok = gamepadMgr.calibrateCenter();
+  showToast(ok ? '已重新校准摇杆静置零点' : '未检测到已连接的手柄');
+});
+document.getElementById('btn-gp-reset-defaults')?.addEventListener('click', () => {
+  gamepadMgr.resetDefaults();
+  syncGamepadDialogUI();
+  showToast('已恢复手柄默认设置');
+});
+
+syncGamepadCockpitUI();
+
 // --- Render Loop & 3D Labels ---
 const tmpVec = new THREE.Vector3();
 function animate() {
   requestAnimationFrame(animate);
+
+  // Poll Xbox/XInput gamepad at 60Hz even in Driver Mode (before 3D render early return!)
+  gamepadMgr.poll(performance.now(), {
+    canTeleop: Boolean(state.playMode && !state.busy && state.sceneData && !document.hidden),
+    modalOpen: isAnyModalOpen(),
+  });
+
   if (state.driverModeActive) return;
 
   // Smooth 60 FPS pose interpolation between 20Hz MuJoCo SSE frames
