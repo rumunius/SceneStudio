@@ -22,12 +22,19 @@ SCENE_ID = "libero-1"
 SETTLE_STEPS = 35
 
 
-def request_json(base_url: str, path: str, body: dict | None = None) -> tuple[dict, int, float]:
+def request_json(
+    base_url: str,
+    path: str,
+    body: dict | None = None,
+) -> tuple[dict, int, float]:
     payload = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"Accept-Encoding": "identity"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         f"{base_url.rstrip('/')}{path}",
         data=payload,
-        headers={"Content-Type": "application/json"} if payload is not None else {},
+        headers=headers,
         method="POST" if payload is not None else "GET",
     )
     started = time.perf_counter()
@@ -36,8 +43,9 @@ def request_json(base_url: str, path: str, body: dict | None = None) -> tuple[di
             raw = response.read()
     except urllib.error.URLError as error:
         raise RuntimeError(f"Request to {path} failed: {error}") from error
+    data = json.loads(raw)
     elapsed_ms = (time.perf_counter() - started) * 1000
-    return json.loads(raw), len(raw), elapsed_ms
+    return data, len(raw), elapsed_ms
 
 
 def validate_load_response(data: dict) -> dict:
@@ -50,6 +58,7 @@ def validate_load_response(data: dict) -> dict:
     assert isinstance(cameras, dict), "public scene response has no camera payload"
     assert cameras.get("agentview"), "agentview image is missing"
     assert cameras.get("robot0_eye_in_hand"), "wrist camera image is missing"
+    assert "hd" not in cameras, "load response unexpectedly renders an unused high-resolution camera"
     assert isinstance(data.get("items"), list), "runtime item list is missing"
     return {
         "geom_count": len(geometry["geoms"]),
@@ -66,6 +75,7 @@ def validate_settle_response(data: dict) -> dict:
     assert isinstance(cameras, dict), "settle response has no camera payload"
     assert cameras.get("agentview"), "settle response has no agentview image"
     assert cameras.get("robot0_eye_in_hand"), "settle response has no wrist camera image"
+    assert "hd" not in cameras, "settle response unexpectedly renders an unused high-resolution camera"
     assert "geometry" not in data, "settle response unexpectedly includes full geometry"
     return {"camera_names": sorted(cameras), "item_count": len(data["items"])}
 

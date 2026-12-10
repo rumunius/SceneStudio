@@ -1444,8 +1444,8 @@ class StudioEngine:
             control_freq=20,
         )
         env.seed(scene.get("seed", 42))
-        env.reset()
         _disable_camera_observables(env)
+        env.reset()
 
         states_file = Path(get_libero_path("init_states")) / task.problem_folder / task.init_states_file
         states = torch.load(states_file, map_location="cpu", weights_only=False)
@@ -1474,7 +1474,7 @@ class StudioEngine:
             "reference_steps": scene.get("scoring", {}).get("reference_steps", [300]),
         }
         self.saved_states = [self.env.sim.get_state().flatten().copy()]
-        return self._state_payload(include_geometry=True, cam_size=256, extra_cam="agentview", shadows=shadows)
+        return self._state_payload(include_geometry=True, cam_size=256, shadows=shadows)
 
     def op_build_custom(self, spec: dict, settle_steps: int = 25, shadows: bool = True) -> dict:
         from libero.libero.envs import OffScreenRenderEnv
@@ -1492,8 +1492,8 @@ class StudioEngine:
             control_freq=20,
         )
         env.seed(int(spec.get("seed", 101)))
-        obs = env.reset()
         _disable_camera_observables(env)
+        obs = env.reset()
 
         # Apply exact XY/Z/Yaw (and full quaternion when saved) to both free-joint objects and static fixtures
         m = env.sim.model
@@ -1571,7 +1571,7 @@ class StudioEngine:
             "task_name": normalize_task_name(spec.get("instruction", "")),
         }
         self.saved_states = [self.env.sim.get_state().flatten().copy()]
-        return self._state_payload(include_geometry=True, cam_size=256, extra_cam="agentview", shadows=shadows)
+        return self._state_payload(include_geometry=True, cam_size=256, shadows=shadows)
 
     def op_set_item_pose(self, name: str, x: float, y: float, z: float | None, yaw: float, shadows: bool = False, quat: list[float] | None = None) -> dict:
         if self.env is None:
@@ -1788,7 +1788,7 @@ class StudioEngine:
                     it["yaw"] = round(quat_wxyz_to_yaw(quat), 4)
                     it["quat"] = [round(float(v), 5) for v in quat]
             self.current_bddl_text = build_bddl(self.current_spec)
-        return self._state_payload(include_geometry=False, cam_size=256, extra_cam="agentview", shadows=shadows)
+        return self._state_payload(include_geometry=False, cam_size=256, shadows=shadows)
 
     def op_step(self, action: list[float], repeat: int = 4, shadows: bool = False, cam_size: int = 256) -> dict:
         if self.env is None:

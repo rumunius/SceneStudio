@@ -1,0 +1,190 @@
+{
+  "captured_at": "2026-12-10T10:53:32.323498+00:00",
+  "base_url": "http://127.0.0.1:8765",
+  "scene_id": "libero-1",
+  "init_state_id": 0,
+  "settle_steps": 35,
+  "runs_per_encoding": 3,
+  "identity": {
+    "load": {
+      "runs": [
+        {
+          "elapsed_ms": 12714.5,
+          "wire_bytes": 21703112,
+          "decoded_bytes": 21703112,
+          "content_encoding": "identity",
+          "geom_count": 82,
+          "mesh_count": 67,
+          "texture_count": 13,
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 12618.5,
+          "wire_bytes": 21703112,
+          "decoded_bytes": 21703112,
+          "content_encoding": "identity",
+          "geom_count": 82,
+          "mesh_count": 67,
+          "texture_count": 13,
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 13185.8,
+          "wire_bytes": 21703112,
+          "decoded_bytes": 21703112,
+          "content_encoding": "identity",
+          "geom_count": 82,
+          "mesh_count": 67,
+          "texture_count": 13,
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        }
+      ],
+      "median_ms": 12714.5,
+      "min_ms": 12618.5,
+      "max_ms": 13185.8
+    },
+    "settle": {
+      "runs": [
+        {
+          "elapsed_ms": 764.6,
+          "wire_bytes": 40500,
+          "decoded_bytes": 40500,
+          "content_encoding": "identity",
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 793.7,
+          "wire_bytes": 40500,
+          "decoded_bytes": 40500,
+          "content_encoding": "identity",
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 761.2,
+          "wire_bytes": 40500,
+          "decoded_bytes": 40500,
+          "content_encoding": "identity",
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        }
+      ],
+      "median_ms": 764.6,
+      "min_ms": 761.2,
+      "max_ms": 793.7
+    }
+  },
+  "gzip": {
+    "load": {
+      "runs": [
+        {
+          "elapsed_ms": 13398.1,
+          "wire_bytes": 8374206,
+          "decoded_bytes": 21703112,
+          "content_encoding": "gzip",
+          "geom_count": 82,
+          "mesh_count": 67,
+          "texture_count": 13,
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 13331.4,
+          "wire_bytes": 8374206,
+          "decoded_bytes": 21703112,
+          "content_encoding": "gzip",
+          "geom_count": 82,
+          "mesh_count": 67,
+          "texture_count": 13,
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 12828.8,
+          "wire_bytes": 8374206,
+          "decoded_bytes": 21703112,
+          "content_encoding": "gzip",
+          "geom_count": 82,
+          "mesh_count": 67,
+          "texture_count": 13,
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        }
+      ],
+      "median_ms": 13331.4,
+      "min_ms": 12828.8,
+      "max_ms": 13398.1
+    },
+    "settle": {
+      "runs": [
+        {
+          "elapsed_ms": 782.8,
+          "wire_bytes": 25552,
+          "decoded_bytes": 40519,
+          "content_encoding": "gzip",
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 777.8,
+          "wire_bytes": 25552,
+          "decoded_bytes": 40519,
+          "content_encoding": "gzip",
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        },
+        {
+          "elapsed_ms": 751.4,
+          "wire_bytes": 25552,
+          "decoded_bytes": 40519,
+          "content_encoding": "gzip",
+          "camera_names": [
+            "agentview",
+            "robot0_eye_in_hand"
+          ],
+          "item_count": 7
+        }
+      ],
+      "median_ms": 777.8,
+      "min_ms": 751.4,
+      "max_ms": 782.8
+    }
+  }
+}
