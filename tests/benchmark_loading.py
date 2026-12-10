@@ -251,9 +251,23 @@ def run_benchmark(base_url: str, runs: int) -> dict:
     assert cache_hit.get("geometry_key") == cache_seed.get("geometry_key")
     assert (cache_hit.get("meta") or {}).get("scene_id") == "libero-2"
     assert cache_hit.get("items") == cache_seed.get("items")
+    cache_miss, cache_miss_bytes, _ = request_json(
+        base_url,
+        "/api/load_public",
+        {
+            "scene_id": "libero-2",
+            "init_state_id": 1,
+            "shadows": False,
+            "cached_geometry_key": "stale:cache-key",
+        },
+    )
+    assert cache_miss.get("geometry_included") is True
+    assert cache_miss.get("geometry")
+    assert cache_miss.get("geometry_key") == cache_seed.get("geometry_key")
     geometry_cache_result = {
         "full_response_bytes": full_geometry_bytes,
         "cache_hit_response_bytes": cached_geometry_bytes,
+        "stale_cache_response_bytes": cache_miss_bytes,
         "response_bytes_reduction_percent": round(
             (1 - cached_geometry_bytes / full_geometry_bytes) * 100, 1
         ),
