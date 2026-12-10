@@ -2650,14 +2650,8 @@ function getMeasuredRefStepsForCurrentScene() {
   const run = state.lastPlayRun;
   if (!run || run.projectKey !== getCurrentProjectKey() || !(run.totalSteps > 0)) return null;
   const goalsLen = Math.max(1, state.spec?.goals?.length || 1);
-  let vals = [];
-  if (run.recommendedRefSteps?.length === goalsLen) {
-    vals = run.recommendedRefSteps.map((v) => Math.max(1, Math.round(Number(v))));
-  } else if (run.perTargetSteps?.length === goalsLen) {
-    vals = run.perTargetSteps.map((v) => Math.max(1, Math.round(Number(v || run.totalSteps))));
-  } else {
-    vals = Array(goalsLen).fill(Math.max(1, Math.round(run.allAttainmentStep || run.totalSteps)));
-  }
+  const sharedStep = Math.max(1, Math.round(Number(run.allAttainmentStep || run.totalSteps)));
+  const vals = Array(goalsLen).fill(sharedStep);
   return { vals, run };
 }
 

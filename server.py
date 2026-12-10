@@ -814,15 +814,16 @@ class StudioEngine:
         return goal_status
 
     def _play_stats_summary(self) -> dict:
-        ref_rec = []
-        if self.play_goal_since:
-            for s in self.play_goal_since:
-                if s is not None:
-                    ref_rec.append(int(s))
-                elif self.step_count > 0:
-                    ref_rec.append(int(self.step_count))
-        elif self.step_count > 0:
-            ref_rec = [int(self.step_count)]
+        shared_ref = (
+            int(self.play_all_success_step)
+            if self.play_all_success_step is not None and self.play_all_success_step > 0
+            else int(self.step_count)
+        )
+        if shared_ref > 0:
+            count = len(self.play_goal_since) if self.play_goal_since else 1
+            ref_rec = [shared_ref] * count
+        else:
+            ref_rec = []
         return {
             "total_steps": int(self.step_count),
             "active_sim_seconds": round(self.step_count * TELEOP_DT, 2),
