@@ -1441,7 +1441,8 @@ class StudioEngine:
 
     # --- Public operations (run inside worker thread) ---
 
-    def op_load_public(self, scene_id: str, init_state_id: int | None = None, shadows: bool = True) -> dict:
+    def op_load_public(self, scene_id: str, init_state_id: int | None = None, shadows: bool = True,
+                       include_geometry: bool = True, cached_geometry_key: str | None = None) -> dict:
         import torch
         from libero.libero import benchmark, get_libero_path
         from libero.libero.envs import OffScreenRenderEnv
@@ -1450,6 +1451,8 @@ class StudioEngine:
         scene = next((s for s in scenes if s["id"] == scene_id), None)
         if scene is None:
             raise ValueError(f"Unknown public scene: {scene_id}")
+        geometry_key = f"{scene['suite']}:{scene['task_id']}"
+        include_geometry = include_geometry and cached_geometry_key != geometry_key
 
         same_active_scene = (
             self.env is not None
@@ -1517,7 +1520,10 @@ class StudioEngine:
             "reference_steps": scene.get("scoring", {}).get("reference_steps", [300]),
         }
         self.saved_states = [self.env.sim.get_state().flatten().copy()]
-        return self._state_payload(include_geometry=True, cam_size=256, shadows=shadows)
+        payload = self._state_payload(include_geometry=include_geometry, cam_size=256, shadows=shadows)
+        payload["geometry_key"] = geometry_key
+        payload["geometry_included"] = include_geometry
+        return payload
 
     def op_build_custom(self, spec: dict, settle_steps: int = 25, shadows: bool = True) -> dict:
         from libero.libero.envs import OffScreenRenderEnv
@@ -2489,6 +2495,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                     body["scene_id"],
                     body.get("init_state_id"),
                     bool(body.get("shadows", True)),
+                    bool(body.get("include_geometry", True)),
+                    body.get("cached_geometry_key"),
                 )
                 return self._send_json(res)
             if path == "/api/build_custom":

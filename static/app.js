@@ -30,6 +30,7 @@ const state = {
   playEpoch: 0,
   lastPlayRun: null,
 };
+let inactivePublicGeometry = null;
 
 // --- Three.js Setup ---
 const viewportEl = document.getElementById('viewport');
@@ -223,6 +224,14 @@ function normalizeTaskName(instr) {
 
 function findRuntimeItem(name) {
   return (state.sceneData?.items || []).find((i) => i.name === name) || null;
+}
+
+function preserveActivePublicGeometry() {
+  if (state.activeProject?.kind !== 'public' || !state.sceneData?.geometry_key || !state.sceneData?.geometry) return;
+  inactivePublicGeometry = {
+    key: state.sceneData.geometry_key,
+    geometry: state.sceneData.geometry,
+  };
 }
 
 function findSpecItem(name) {
@@ -1451,6 +1460,7 @@ async function loadCustomProject(projectId, skipConfirm = false) {
   try {
     const data = await api('/api/projects/load', { id: projectId, settle_steps: 20 });
     const proj = data.project;
+    preserveActivePublicGeometry();
     state.activeProject = { kind: 'custom', id: proj.id, label: proj.label };
     state.dirty = false;
     clearHistory();
@@ -1489,7 +1499,11 @@ async function cloneCustomProject(p) {
 async function forkPublicToCustom(sceneId, label) {
   setLoading(true, `正在克隆公开题 ${sceneId} 为原创题...`);
   try {
-    const pub = await api('/api/load_public', { scene_id: sceneId, init_state_id: 0 });
+    const pub = await api('/api/load_public', {
+      scene_id: sceneId,
+      init_state_id: 0,
+      include_geometry: false,
+    });
     const newId = `custom-${sceneId}-${Date.now().toString(36).slice(-4)}`;
     const newLabel = `${label} (原创改版)`;
     const saved = await api('/api/projects/save', { id: newId, label: newLabel, spec: pub.spec });
@@ -1515,11 +1529,37 @@ async function loadPublicScene(sceneId, skipConfirm = false) {
   const initId = Number(document.getElementById('init-state-input').value || 0);
   setLoading(true, `正在加载公开题 ${sceneId} (Init #${initId})...`);
   try {
+    const currentPublic = state.activeProject?.kind === 'public'
+      && state.sceneData?.geometry_key
+      && state.sceneData?.geometry
+      ? { key: state.sceneData.geometry_key, geometry: state.sceneData.geometry }
+      : null;
+    const targetScene = (state.projects.public || []).find((scene) => scene.id === sceneId);
+    const expectedGeometryKey = targetScene ? `${targetScene.suite}:${targetScene.task_id}` : null;
+    const cachedGeometry = currentPublic?.key === expectedGeometryKey
+      ? currentPublic.geometry
+      : inactivePublicGeometry?.key === expectedGeometryKey
+        ? inactivePublicGeometry.geometry
+        : null;
     const data = await api('/api/load_public', {
       scene_id: sceneId,
       init_state_id: initId,
       shadows: false,
+      include_geometry: true,
+      cached_geometry_key: cachedGeometry ? expectedGeometryKey : null,
     });
+    if (!data.geometry && data.geometry_included === false
+        && cachedGeometry && data.geometry_key === expectedGeometryKey) {
+      data.geometry = cachedGeometry;
+    }
+    if (!data.geometry || !data.geometry_key) {
+      throw new Error('公开题几何缓存不可用，请重新加载');
+    }
+    if (currentPublic && currentPublic.key !== data.geometry_key) {
+      inactivePublicGeometry = currentPublic;
+    } else if (inactivePublicGeometry?.key === data.geometry_key) {
+      inactivePublicGeometry = null;
+    }
     state.activeProject = { kind: 'public', id: sceneId, label: data.meta?.label || sceneId };
     state.dirty = false;
     clearHistory();
@@ -1558,6 +1598,7 @@ async function rebuildCustomScene(settleSteps = 20, opts = {}) {
       settle_steps: settleSteps,
       shadows: false,
     });
+    preserveActivePublicGeometry();
     state.gripperClosed = false;
     syncGripperButton();
     buildGeometryFromMuJoCo(data);

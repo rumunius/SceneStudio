@@ -162,6 +162,42 @@ def run_benchmark(base_url: str, runs: int) -> dict:
                                      **validate_load_response(restored_scene)},
     }
 
+    cache_seed, full_geometry_bytes, _ = request_json(
+        base_url,
+        "/api/load_public",
+        {"scene_id": "libero-2", "init_state_id": 1, "shadows": False},
+    )
+    assert cache_seed.get("geometry_included") is True
+    assert cache_seed.get("geometry")
+    request_json(base_url, "/api/load_public", {
+        "scene_id": "libero-1", "init_state_id": 0, "shadows": False,
+    })
+    cache_hit, cached_geometry_bytes, cache_hit_ms = request_json(
+        base_url,
+        "/api/load_public",
+        {
+            "scene_id": "libero-2",
+            "init_state_id": 1,
+            "shadows": False,
+            "cached_geometry_key": cache_seed["geometry_key"],
+        },
+    )
+    assert cache_hit.get("geometry_included") is False
+    assert "geometry" not in cache_hit
+    assert cache_hit.get("geometry_key") == cache_seed.get("geometry_key")
+    assert (cache_hit.get("meta") or {}).get("scene_id") == "libero-2"
+    assert cache_hit.get("items") == cache_seed.get("items")
+    geometry_cache_result = {
+        "full_response_bytes": full_geometry_bytes,
+        "cache_hit_response_bytes": cached_geometry_bytes,
+        "response_bytes_reduction_percent": round(
+            (1 - cached_geometry_bytes / full_geometry_bytes) * 100, 1
+        ),
+        "cache_hit_elapsed_ms": round(cache_hit_ms, 1),
+        "geometry_key": cache_hit["geometry_key"],
+        "item_count": len(cache_hit["items"]),
+    }
+
     return {
         "captured_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "base_url": base_url,
@@ -177,6 +213,7 @@ def run_benchmark(base_url: str, runs: int) -> dict:
             "scene_shapes": switch_shapes,
         },
         "public_custom_public_transition": custom_transition,
+        "browser_geometry_cache_api": geometry_cache_result,
     }
 
 
