@@ -1680,6 +1680,83 @@ class StudioEngine:
         self.play_snapshot = None
         return self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
 
+    def _apply_play_checkpoint(self, cp: dict):
+        """Instantly restore MuJoCo state, virtual setpoint, gripper, and goal tracking to a pause checkpoint."""
+        with self._teleop_lock:
+            self.teleop_input["pos"] = [0.0, 0.0, 0.0]
+            self.teleop_input["rot"] = [0.0, 0.0, 0.0]
+            self.teleop_input["wait"] = False
+            self.teleop_input["gripper"] = float(cp["gripper"])
+            self.teleop_gripper_remaining = 0
+        self.teleop_settle_remaining = 0
+        self.teleop_was_moving = False
+        self.teleop_is_running = False
+
+        obs = self.env.set_init_state(cp["sim_state"])
+        try:
+            ctrl = self.env.env.robots[0].controller
+            ctrl.update(force=True)
+            if hasattr(ctrl, "reset_goal"):
+                ctrl.reset_goal()
+        except Exception:
+            pass
+        self.last_obs = obs
+        self.step_count = int(cp["step_count"])
+        self.play_goal_since = list(cp["play_goal_since"])
+        self.play_all_success_step = cp["play_all_success_step"]
+        self.teleop_target_pos = np.asarray(obs["robot0_eef_pos"], dtype=np.float64).copy()
+        self.teleop_target_quat = np.asarray(obs["robot0_eef_quat"], dtype=np.float64).copy()
+
+    def op_play_undo(self, cam_size: int = 256) -> dict:
+        if self.env is None or not self.play_mode or not self.play_undo_stack:
+            return {"noop": True, "reason": "not_in_play_mode", "play_history": self._play_history_summary()}
+        inp, _ = self._snapshot_teleop_input()
+        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"]:
+            return {"noop": True, "reason": "moving", "play_history": self._play_history_summary()}
+
+        if self.step_count > self.play_undo_stack[-1]["step_count"]:
+            # User hit Undo right after releasing keys (during settle tail before pause checkpoint pushed)
+            cur_cp = self._capture_play_checkpoint()
+            target_cp = self.play_undo_stack[-1]
+            cur_cp["trace_slice"] = self.play_trace[target_cp["step_count"] :]
+            self.play_redo_stack.append(cur_cp)
+            self.play_trace = self.play_trace[: target_cp["step_count"]]
+        else:
+            if len(self.play_undo_stack) <= 1:
+                return {"noop": True, "reason": "empty", "play_history": self._play_history_summary()}
+            cur_cp = self.play_undo_stack.pop()
+            target_cp = self.play_undo_stack[-1]
+            cur_cp["trace_slice"] = self.play_trace[target_cp["step_count"] : cur_cp["step_count"]]
+            self.play_redo_stack.append(cur_cp)
+            self.play_trace = self.play_trace[: target_cp["step_count"]]
+
+        self._apply_play_checkpoint(target_cp)
+        payload = self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
+        payload["gripper_closed"] = bool(target_cp["gripper"] > 0.0)
+        payload["noop"] = False
+        return payload
+
+    def op_play_redo(self, cam_size: int = 256) -> dict:
+        if self.env is None or not self.play_mode:
+            return {"noop": True, "reason": "not_in_play_mode", "play_history": self._play_history_summary()}
+        inp, _ = self._snapshot_teleop_input()
+        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"]:
+            return {"noop": True, "reason": "moving", "play_history": self._play_history_summary()}
+        if not self.play_redo_stack:
+            return {"noop": True, "reason": "empty", "play_history": self._play_history_summary()}
+
+        next_cp = self.play_redo_stack.pop()
+        trace_slice = next_cp.pop("trace_slice", [])
+        if trace_slice:
+            self.play_trace.extend(trace_slice)
+        self.play_undo_stack.append(next_cp)
+
+        self._apply_play_checkpoint(next_cp)
+        payload = self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
+        payload["gripper_closed"] = bool(next_cp["gripper"] > 0.0)
+        payload["noop"] = False
+        return payload
+
     def op_save_replay(self, params: dict | None = None) -> dict:
         """Deterministically re-render the executed play_trace into official-compatible JSONL + metadata + watermarked MP4."""
         if self.env is None or not self.play_mode or self.play_snapshot is None:
@@ -2196,6 +2273,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return self._send_json(ENGINE.update_teleop_input(body))
             if path == "/api/play/save_replay":
                 res = ENGINE.call(ENGINE.op_save_replay, body)
+                return self._send_json(res)
+            if path == "/api/play/undo":
+                res = ENGINE.call(ENGINE.op_play_undo, int(body.get("cam_size", 256)))
+                return self._send_json(res)
+            if path == "/api/play/redo":
+                res = ENGINE.call(ENGINE.op_play_redo, int(body.get("cam_size", 256)))
                 return self._send_json(res)
             if path == "/api/play/start":
                 res = ENGINE.call(ENGINE.op_play_start, int(body.get("cam_size", 256)))

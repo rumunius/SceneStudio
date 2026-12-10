@@ -536,6 +536,26 @@ function updateSaveReplayButtons(stepCount) {
   }
 }
 
+function updatePlayHistoryButtons(playHistory) {
+  const undoCount = Number(playHistory?.undo_count ?? 0);
+  const redoCount = Number(playHistory?.redo_count ?? 0);
+  const pausedOrCalm = state.teleopState !== 'moving' && state.teleopState !== 'wait';
+  const canUndo = Boolean(state.playMode && !state.busy && pausedOrCalm && undoCount > 0);
+  const canRedo = Boolean(state.playMode && !state.busy && pausedOrCalm && redoCount > 0);
+  for (const id of ['btn-play-undo', 'btn-driver-undo']) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.disabled = !canUndo;
+    btn.textContent = undoCount > 0 ? `↶ 撤回 (${undoCount}) [U]` : '↶ 撤回 (U)';
+  }
+  for (const id of ['btn-play-redo', 'btn-driver-redo']) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.disabled = !canRedo;
+    btn.textContent = redoCount > 0 ? `↷ 重做 (${redoCount}) [I]` : '↷ 重做 (I)';
+  }
+}
+
 function updateTeleopStatePill(tState) {
   state.teleopState = tState || 'paused';
   const el = document.getElementById('teleop-state-pill');
@@ -606,6 +626,8 @@ function syncPlayModeUI(isPlay) {
   state.playMode = !!isPlay;
   document.body.classList.toggle('play-mode', state.playMode);
   document.getElementById('btn-play-start').classList.toggle('hidden', state.playMode);
+  document.getElementById('btn-play-undo')?.classList.toggle('hidden', !state.playMode);
+  document.getElementById('btn-play-redo')?.classList.toggle('hidden', !state.playMode);
   document.getElementById('btn-play-save-replay')?.classList.toggle('hidden', !state.playMode);
   document.getElementById('btn-play-reset').classList.toggle('hidden', !state.playMode);
   document.getElementById('btn-play-stop').classList.toggle('hidden', !state.playMode);
@@ -623,7 +645,7 @@ function syncPlayModeUI(isPlay) {
   const hud = document.getElementById('hud-hint');
   if (hud) {
     hud.textContent = state.playMode
-      ? '▶ 20Hz 实时遥操：按住 WASD(支持斜向) · R/F 升降 · Q/E Yaw · ↑↓←→ 姿态 · Space 夹爪 · P 落稳 · Shift 屏息降速 ×0.25 · 松手停表不计步'
+      ? '▶ 20Hz 实时遥操：按住 WASD(斜向) · R/F 升降 · Q/E Yaw · ↑↓←→ 姿态 · Space 夹爪 · Shift 屏息 ×0.25 · 停表按 U 撤回 / I 重做'
       : '✎ 编辑模式 (Edit Mode)：左键旋转 · 右键平移 · 滚轮缩放 · 点击物品拖放 XYZ 手柄 · W 移动 / E 旋转 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存';
   }
   if (state.playMode) {
@@ -647,6 +669,7 @@ function syncPlayModeUI(isPlay) {
     setDriverModeActive(false);
   }
   updateSaveReplayButtons(state.sceneData?.step_count ?? 0);
+  updatePlayHistoryButtons(state.sceneData?.play_history);
 }
 
 function applyStateUpdate(data) {
@@ -709,6 +732,7 @@ function applyStateUpdate(data) {
     recordMeasuredPlayRun(data.play_stats);
   }
   updateSaveReplayButtons(data.step_count ?? 0);
+  updatePlayHistoryButtons(data.play_history);
 
   renderGoalHud(data.goal_status);
   if (state.driverModeActive) {
@@ -1768,9 +1792,13 @@ function applyTeleopFrame(frame) {
     document.getElementById('robot-eef-text').textContent =
       `EEF: [${frame.robot.eef_pos.map((v) => v.toFixed(2)).join(', ')}] · 夹爪 ${widthCm}cm`;
   }
+  if (frame.play_history) {
+    state.sceneData.play_history = frame.play_history;
+  }
   document.getElementById('step-count-text').textContent = `Steps: ${frame.step_count ?? 0}`;
   updateTeleopStatePill(frame.teleop_state || 'paused');
   updateSaveReplayButtons(frame.step_count ?? 0);
+  updatePlayHistoryButtons(state.sceneData.play_history);
 
   if (frame.goal_status) {
     renderGoalHud(frame.goal_status);
@@ -1798,6 +1826,48 @@ function disconnectTeleopStream() {
   if (teleopCtrl.sse) {
     teleopCtrl.sse.close();
     teleopCtrl.sse = null;
+  }
+}
+
+async function performPlayHistory(action) {
+  if (!state.playMode || state.busy || !state.sceneData) return;
+  if (teleopCtrl.keys.size > 0 || teleopCtrl.pointerAct || teleopCtrl.pointerWait || state.teleopState === 'moving' || state.teleopState === 'wait') {
+    showToast('请先松手停表后再撤回 / 重做');
+    return;
+  }
+  const endpoint = action === 'undo' ? '/api/play/undo' : '/api/play/redo';
+  state.busy = true;
+  updatePlayHistoryButtons(state.sceneData?.play_history);
+  try {
+    const res = await api(endpoint, { cam_size: getDesiredCamSize() });
+    if (res.noop) {
+      updatePlayHistoryButtons(res.play_history);
+      if (res.reason === 'moving') {
+        showToast('请先松手停表后再撤回 / 重做');
+      } else {
+        showToast(action === 'undo' ? '已回到起点，没有可撤回的步骤' : '没有可重做的步骤');
+      }
+      return;
+    }
+    if (typeof res.gripper_closed === 'boolean') {
+      state.gripperClosed = res.gripper_closed;
+      syncGripperButton();
+    }
+    applyStateUpdate(res);
+    updateTeleopStatePill('paused');
+    teleopCtrl.lastSig = '';
+    const hist = res.play_history || {};
+    if (action === 'undo') {
+      showToast(`↶ 已撤回至 Step ${res.step_count ?? 0}（还可撤回 ${hist.undo_count ?? 0} 步）`);
+    } else {
+      showToast(`↷ 已重做至 Step ${res.step_count ?? 0}（还可重做 ${hist.redo_count ?? 0} 步）`);
+    }
+  } catch (err) {
+    showToast((action === 'undo' ? '撤回' : '重做') + '失败: ' + err.message);
+  } finally {
+    state.busy = false;
+    updateSaveReplayButtons(state.sceneData?.step_count ?? 0);
+    updatePlayHistoryButtons(state.sceneData?.play_history);
   }
 }
 
@@ -1879,6 +1949,10 @@ document.getElementById('btn-driver-exit-zen').addEventListener('click', () => {
   showToast('已退出驾驶员视图，恢复 3D 视口（仍处于试玩模式）');
 });
 
+document.getElementById('btn-driver-undo')?.addEventListener('click', () => performPlayHistory('undo'));
+document.getElementById('btn-play-undo')?.addEventListener('click', () => performPlayHistory('undo'));
+document.getElementById('btn-driver-redo')?.addEventListener('click', () => performPlayHistory('redo'));
+document.getElementById('btn-play-redo')?.addEventListener('click', () => performPlayHistory('redo'));
 document.getElementById('btn-driver-save-replay')?.addEventListener('click', saveCurrentReplay);
 document.getElementById('btn-play-save-replay')?.addEventListener('click', saveCurrentReplay);
 
@@ -2477,6 +2551,13 @@ window.addEventListener('keydown', (e) => {
         state.gripperClosed = !state.gripperClosed;
         syncGripperButton();
         sendTeleopInput(true);
+      }
+      return;
+    }
+    if (k === 'u' || k === 'i') {
+      e.preventDefault();
+      if (!e.repeat) {
+        performPlayHistory(k === 'u' ? 'undo' : 'redo');
       }
       return;
     }
