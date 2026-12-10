@@ -1660,8 +1660,8 @@ const TELEOP_KEY_MAP = {
   f: { axis: 2, sign: -1, wasd: false },
   arrowleft: { axis: 3, sign: -1, wasd: false },
   arrowright: { axis: 3, sign: 1, wasd: false },
-  arrowup: { axis: 4, sign: 1, wasd: false },
-  arrowdown: { axis: 4, sign: -1, wasd: false },
+  arrowup: { axis: 4, sign: -1, wasd: false },
+  arrowdown: { axis: 4, sign: 1, wasd: false },
   q: { axis: 5, sign: 1, wasd: false },
   e: { axis: 5, sign: -1, wasd: false },
 };
