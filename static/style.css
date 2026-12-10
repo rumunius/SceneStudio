@@ -444,6 +444,11 @@ input[type="text"], input[type="number"], select {
   border-color: var(--success);
   color: #6ee794;
 }
+.goal-pill.warn {
+  background: rgba(210, 153, 34, 0.2);
+  border-color: var(--warn);
+  color: #ffe08a;
+}
 
 .cam-pair {
   display: grid;

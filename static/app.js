@@ -675,10 +675,24 @@ function renderGoalHud(goalStatus) {
     return;
   }
   const pills = [];
-  pills.push(
-    `<div class="goal-pill ${goalStatus.success ? 'ok' : ''}">` +
-    `${goalStatus.success ? '✅ 任务已达成 (check_success=True)' : '⏳ 任务进行中'}</div>`
-  );
+  if (state.playMode) {
+    pills.push(
+      `<div class="goal-pill ${goalStatus.success ? 'ok' : ''}">` +
+      `${goalStatus.success ? '✅ 任务已达成 (check_success=True)' : '⏳ 任务进行中'}</div>`
+    );
+  } else {
+    const anySatisfied = goalStatus.goals.some((g) => g.satisfied);
+    let cls = '';
+    let text = '✎ 编辑模式 · 待试玩';
+    if (goalStatus.success) {
+      cls = 'warn';
+      text = '⚠ 编辑模式 · 初始已达成目标 (check_success=True)';
+    } else if (anySatisfied) {
+      cls = 'warn';
+      text = '⚠ 编辑模式 · 部分初始目标已满足';
+    }
+    pills.push(`<div class="goal-pill ${cls}">${text}</div>`);
+  }
   for (const g of goalStatus.goals || []) {
     pills.push(
       `<div class="goal-pill ${g.satisfied ? 'ok' : ''}">` +
