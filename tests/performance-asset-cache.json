@@ -1,11 +1,11 @@
 {
-  "captured_at": "2026-12-10T12:00:27.207189+00:00",
+  "captured_at": "2026-12-10T12:15:18.968999+00:00",
   "base_url": "http://127.0.0.1:8765",
   "scene_id": "libero-1",
   "init_state_id": 0,
   "settle_steps": 35,
   "cold_load": {
-    "elapsed_ms": 6875.7,
+    "elapsed_ms": 16156.9,
     "response_bytes": 21709122,
     "geom_count": 82,
     "mesh_count": 67,
@@ -19,7 +19,7 @@
   "warm_load": {
     "runs": [
       {
-        "elapsed_ms": 5255.1,
+        "elapsed_ms": 7240.1,
         "response_bytes": 21709122,
         "geom_count": 82,
         "mesh_count": 67,
@@ -31,14 +31,14 @@
         "item_count": 7
       }
     ],
-    "median_ms": 5255.1,
-    "min_ms": 5255.1,
-    "max_ms": 5255.1
+    "median_ms": 7240.1,
+    "min_ms": 7240.1,
+    "max_ms": 7240.1
   },
   "manual_settle": {
     "runs": [
       {
-        "elapsed_ms": 651.0,
+        "elapsed_ms": 779.0,
         "response_bytes": 40500,
         "camera_names": [
           "agentview",
@@ -47,9 +47,9 @@
         "item_count": 7
       }
     ],
-    "median_ms": 651.0,
-    "min_ms": 651.0,
-    "max_ms": 651.0
+    "median_ms": 779.0,
+    "min_ms": 779.0,
+    "max_ms": 779.0
   },
   "public_switch_sequence": {
     "sequence": [
@@ -61,7 +61,7 @@
       {
         "run": 1,
         "scene_id": "libero-2",
-        "elapsed_ms": 5891.5,
+        "elapsed_ms": 10508.3,
         "response_bytes": 24761334,
         "geom_count": 67,
         "mesh_count": 59,
@@ -75,7 +75,7 @@
       {
         "run": 1,
         "scene_id": "libero-1",
-        "elapsed_ms": 7019.8,
+        "elapsed_ms": 7376.0,
         "response_bytes": 21709122,
         "geom_count": 82,
         "mesh_count": 67,
@@ -113,11 +113,11 @@
   "public_custom_public_transition": {
     "add_object": {
       "uncached": {
-        "elapsed_ms": 13602.3,
+        "elapsed_ms": 14968.8,
         "response_bytes": 25173415
       },
       "cached": {
-        "elapsed_ms": 13653.0,
+        "elapsed_ms": 13811.9,
         "response_bytes": 74957,
         "mesh_count": 68,
         "mesh_assets_reused": 66,
@@ -127,7 +127,7 @@
       }
     },
     "delete_object": {
-      "elapsed_ms": 11370.2,
+      "elapsed_ms": 11916.9,
       "response_bytes": 72883,
       "mesh_count": 67,
       "mesh_assets_reused": 66,
@@ -136,7 +136,7 @@
       "geom_count": 82
     },
     "return_to_cached_public": {
-      "elapsed_ms": 6845.3,
+      "elapsed_ms": 7274.7,
       "response_bytes": 21709122,
       "geom_count": 82,
       "mesh_count": 67,
@@ -152,7 +152,7 @@
     "full_response_bytes": 24761334,
     "cache_hit_response_bytes": 45455,
     "response_bytes_reduction_percent": 99.8,
-    "cache_hit_elapsed_ms": 4669.5,
+    "cache_hit_elapsed_ms": 5190.1,
     "geometry_key": "libero_object:0",
     "item_count": 7
   }
