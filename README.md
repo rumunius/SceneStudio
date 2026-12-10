@@ -17,7 +17,8 @@
    - **真实双机位与高清实拍**：实时查看 `agentview` 与 `robot0_eye_in_hand` 双视角画面（可切换 `128px` 选手视角），并支持 `512`/`640`/`768` 分辨率高清 MuJoCo 实拍预览。
    - **20Hz 实时连续遥操（Play 模式）**：采用闭环虚拟设定点控制与 SSE 实时推送，退出试玩自动还原布局：
      - 键盘控制：`WASD` 水平移动（支持斜向）、`R`/`F` 升降、`Q`/`E` Yaw、`↑↓←→` 腕部姿态（Pitch/Roll）、`Space` 切换夹爪、`C` 按住保持位姿并推进物理落稳、`Shift` 按住屏息降速（`×0.25`）、`Alt` 按住反转 WASD。
-     - **驾驶员模式（禅模式）**：勾选后进入试玩自动隐藏 3D 编辑界面，居中放大 `128×128` 双目选手视窗并展示英文指令与各目标实时判定状态（按 `Esc` 可退出驾驶员视图）。
+     - **Xbox / XInput 手柄控制（Web Gamepad API）**：浏览器原生接入（无需容器直通驱动），内置 **4 套可切换 6-DOF 预设**（`A · 全模拟背键`、`B · Twin-Stick 直出六轴`、`C · 星际拓荒飞船驾驶舱/着陆双态`、`D · 无人机 Mode 2 增强`），支持摇杆径向死区、零点校准、混合曲线与外圈方化、双目参考系切换（左屏 `AgentView` / 右屏 `Wrist-H`、`Wrist-3D` 或星际拓荒 `飞船驾驶舱`）、`R3` 长按垂直回正、双马达触觉震动（夹爪抓实/空夹、目标达成/丢失、切屏与停表反馈），以及独立设置弹窗与 `localStorage` 持久化。
+     - **驾驶员模式（禅模式）**：勾选后进入试玩自动隐藏 3D 编辑界面，居中放大 `128×128` 双目选手视窗并展示英文指令与各目标实时判定状态（按 `Esc` 或手柄 `View` 可切换视图）；连接手柄后自动切换为精简驾驶舱状态条与双目控制系高亮边框。
      - **试玩无误差撤回/重做**：停表状态下按 `Z` / `X`（或点击按钮）可无误差回退或重做至上一次停表快照。
    - **试玩回放导出（`replays/`）**：点击「💾 保存回放」可将当前试玩轨迹从初始快照重新确定性渲染，保存带步数水印的 `replay.mp4`、`trajectory-steps.jsonl`、`trajectory.json`（含回放一致性校验与 `scoring v2` 预估分）、`replay-info.json` 与 `init_state.npy`。
 4. **私题包导出与官方校验**
@@ -37,7 +38,7 @@ SceneStudio/
 ├── practice-scenes.json             # 官方三道公开题目配置（libero-1 ~ libero-3）
 ├── start-studio.ps1                 # Windows PowerShell 一键启动脚本
 ├── stop-studio.ps1                  # Windows PowerShell 一键停止脚本
-├── static/                          # 前端 UI（index.html / app.js / style.css）
+├── static/                          # 前端 UI 与手柄引擎（index.html / app.js / gamepad.js / style.css）
 ├── projects/                        # 本地自定义场景工程保存目录（默认仅含 .gitkeep，*.json 已忽略）
 ├── replays/                         # 试玩回放与轨迹导出目录（按时间戳生成，已由 .gitignore 忽略）
 ├── evaluation_adapters/             # 官方评测校验器独立副本（移除目标数与 2000 步硬上限）
