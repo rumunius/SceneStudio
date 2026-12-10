@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import datetime
 import hashlib
 import io
@@ -132,6 +133,130 @@ def quat_wxyz_to_yaw(q) -> float:
 def yaw_to_quat_wxyz(yaw: float) -> list[float]:
     half = 0.5 * float(yaw)
     return [math.cos(half), 0.0, 0.0, math.sin(half)]
+
+
+def _quat_mul_wxyz(q1, q2) -> list[float]:
+    w1, x1, y1, z1 = float(q1[0]), float(q1[1]), float(q1[2]), float(q1[3])
+    w2, x2, y2, z2 = float(q2[0]), float(q2[1]), float(q2[2]), float(q2[3])
+    out = np.array(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        dtype=np.float64,
+    )
+    n = float(np.linalg.norm(out))
+    if n > 1e-8:
+        out /= n
+    return out.tolist()
+
+
+def _body_world_z_bounds(model, data, bid: int) -> tuple[float, float] | None:
+    """Compute tight world-Z (z_min, z_max) of all geoms attached to body `bid`."""
+    if bid < 0:
+        return None
+    z_min = float("inf")
+    z_max = float("-inf")
+    found = False
+    for gid in range(model.ngeom):
+        if int(model.geom_bodyid[gid]) != bid:
+            continue
+        gtype = int(model.geom_type[gid])
+        gpos = data.geom_xpos[gid]
+        gsize = model.geom_size[gid]
+        rmat = data.geom_xmat[gid].reshape(3, 3)
+        z_row = rmat[2, :]
+        if gtype == 7:  # mesh
+            mid = int(model.geom_dataid[gid])
+            if mid < 0:
+                continue
+            vadr = int(model.mesh_vertadr[mid])
+            vnum = int(model.mesh_vertnum[mid])
+            if vnum <= 0:
+                continue
+            wz = model.mesh_vert[vadr : vadr + vnum] @ z_row + float(gpos[2])
+            z_min = min(z_min, float(wz.min()))
+            z_max = max(z_max, float(wz.max()))
+            found = True
+        elif gtype == 6:  # box
+            hz = float(np.sum(np.abs(z_row) * gsize[:3]))
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+        elif gtype == 5:  # cylinder
+            r, hh = float(gsize[0]), float(gsize[1])
+            cos_a = abs(float(z_row[2]))
+            sin_a = math.sqrt(max(0.0, 1.0 - cos_a * cos_a))
+            hz = hh * cos_a + r * sin_a
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+        elif gtype == 3:  # capsule
+            r, hh = float(gsize[0]), float(gsize[1])
+            hz = r + hh * abs(float(z_row[2]))
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+        elif gtype == 2:  # sphere
+            r = float(gsize[0])
+            z_min = min(z_min, float(gpos[2]) - r)
+            z_max = max(z_max, float(gpos[2]) + r)
+            found = True
+        elif gtype == 4:  # ellipsoid
+            hz = float(np.linalg.norm(z_row * gsize[:3]))
+            z_min = min(z_min, float(gpos[2]) - hz)
+            z_max = max(z_max, float(gpos[2]) + hz)
+            found = True
+    return (z_min, z_max) if found else None
+
+
+def _match_site_region(
+    spos: np.ndarray,
+    smat: np.ndarray,
+    ssize: np.ndarray,
+    rname: str,
+    obj_pos: np.ndarray,
+    obj_z_min: float | None,
+) -> tuple[bool, float]:
+    """Check whether an object sits on a surface site or inside a volume site without bleeding across boundaries."""
+    local = smat.T @ (obj_pos - spos)
+    site_world_half_z = float(np.sum(np.abs(smat[2, :]) * ssize[:3]))
+    is_surface = rname.endswith("top_side") or rname.endswith("cook_region") or site_world_half_z <= 0.01
+
+    if is_surface:
+        horiz_sq = 0.0
+        for k in range(3):
+            if abs(float(smat[2, k])) <= 0.7:
+                if abs(float(local[k])) > float(ssize[k]) + 0.015:
+                    return False, float("inf")
+                horiz_sq += float(local[k]) ** 2
+        surface_z = float(spos[2]) + site_world_half_z
+        if obj_z_min is not None:
+            dz = float(obj_z_min) - surface_z
+            if dz < -0.020 or dz > 0.045 or float(obj_pos[2]) < surface_z - 0.005:
+                return False, float("inf")
+            score = abs(dz) + 0.25 * math.sqrt(horiz_sq)
+        else:
+            dz = float(obj_pos[2]) - surface_z
+            if dz < -0.005 or dz > 0.12:
+                return False, float("inf")
+            score = abs(dz) + 0.25 * math.sqrt(horiz_sq)
+        return True, score
+
+    # Volume site (drawer/container/microwave/shelf interior): check true OBB with tight vertical tolerance
+    # so e.g. top_region (3cm half-height) never bleeds upward through top_side!
+    horiz_sq = 0.0
+    for k in range(3):
+        if abs(float(smat[2, k])) <= 0.7:
+            if abs(float(local[k])) > float(ssize[k]) + 0.015:
+                return False, float("inf")
+            horiz_sq += float(local[k]) ** 2
+    world_dz = float(obj_pos[2] - spos[2])
+    if world_dz < -(site_world_half_z + 0.010) or world_dz > (site_world_half_z + 0.005):
+        return False, float("inf")
+    return True, abs(world_dz) + 0.25 * math.sqrt(horiz_sq)
 
 
 def _rot_err_xyzw(target, current) -> np.ndarray:
@@ -320,6 +445,7 @@ class StudioEngine:
         self._next_tick_at = 0.0
 
         # Episode trace, pause-checkpoint undo/redo stacks & per-target attainment tracking
+        self.play_epoch = 0
         self.play_trace: list[dict] = []
         self.play_undo_stack: list[dict] = []
         self.play_redo_stack: list[dict] = []
@@ -343,6 +469,16 @@ class StudioEngine:
         with self._teleop_lock:
             if q in self._sse_clients:
                 self._sse_clients.remove(q)
+
+    def _flush_sse_queues(self):
+        with self._teleop_lock:
+            clients = list(self._sse_clients)
+        for q in clients:
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
 
     def _broadcast_sse(self, payload: dict):
         data_str = json.dumps(payload, ensure_ascii=False, allow_nan=False)
@@ -371,8 +507,11 @@ class StudioEngine:
         while len(rot) < 3:
             rot.append(0.0)
         new_gripper = 1.0 if float(data.get("gripper", -1.0)) > 0.0 else -1.0
+        req_epoch = data.get("epoch")
         now = time.monotonic()
         with self._teleop_lock:
+            if req_epoch is not None and int(req_epoch) < self.play_epoch:
+                return {"ok": True, "stale": True, "play_epoch": self.play_epoch}
             prev_gripper = self.teleop_input["gripper"]
             self.teleop_input["pos"] = pos
             self.teleop_input["rot"] = rot
@@ -387,7 +526,7 @@ class StudioEngine:
             if new_gripper != prev_gripper and self.play_mode:
                 self.teleop_gripper_remaining = TELEOP_GRIPPER_STEPS
         self._wake_worker()
-        return {"ok": True}
+        return {"ok": True, "play_epoch": self.play_epoch}
 
     def _clear_teleop_input(self):
         with self._teleop_lock:
@@ -534,11 +673,74 @@ class StudioEngine:
                 return False
         return True
 
+    def _capture_full_sim_snapshot(self) -> dict:
+        """Capture bitwise-exact full MuJoCo MjData copy (~195 KB) + OSC controller + gripper + Observable clock."""
+        mj_data = copy.copy(self.env.sim.data._data)
+
+        r = self.env.env.robots[0]
+        c = r.controller
+        obs_state = {}
+        for k, ob in getattr(self.env.env, "_observables", {}).items():
+            if not ob.is_enabled():
+                continue
+            val = ob._current_observed_value
+            obs_state[k] = (
+                float(ob._time_since_last_sample),
+                bool(ob._sampled),
+                float(ob._current_delay),
+                val.copy() if isinstance(val, np.ndarray) else copy.deepcopy(val),
+            )
+        ctrl_state = {}
+        for k, v in vars(c).items():
+            if k == "sim":
+                continue
+            ctrl_state[k] = v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)
+        g_act = getattr(r.gripper, "current_action", None)
+        proprio = {}
+        if self.last_obs is not None:
+            for k in ("robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "robot0_joint_pos"):
+                if k in self.last_obs:
+                    v = self.last_obs[k]
+                    proprio[k] = v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)
+        return {
+            "mj_data": mj_data,
+            "gripper_action": g_act.copy() if isinstance(g_act, np.ndarray) else copy.deepcopy(g_act),
+            "ctrl_state": ctrl_state,
+            "env_timestep": int(self.env.env.timestep),
+            "env_cur_time": float(self.env.env.cur_time),
+            "obs_state": obs_state,
+            "proprio": proprio,
+        }
+
+    def _restore_full_sim_snapshot(self, snap: dict) -> dict:
+        """Bitwise-exact restore via native MuJoCo MjData copy (preserves all kinematics, cameras, qM, qfrc_bias, contacts & warmstart)."""
+        self.env.sim.data._data = copy.copy(snap["mj_data"])
+
+        r = self.env.env.robots[0]
+        c = r.controller
+        if snap["gripper_action"] is not None:
+            ga = snap["gripper_action"]
+            r.gripper.current_action = ga.copy() if isinstance(ga, np.ndarray) else copy.deepcopy(ga)
+        for k, v in snap["ctrl_state"].items():
+            setattr(c, k, v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v))
+        self.env.env.timestep = snap["env_timestep"]
+        self.env.env.cur_time = snap["env_cur_time"]
+        for k, (ts, samp, dly, val) in snap["obs_state"].items():
+            ob = self.env.env._observables.get(k)
+            if ob is not None:
+                ob._time_since_last_sample = ts
+                ob._sampled = samp
+                ob._current_delay = dly
+                ob._current_observed_value = val.copy() if isinstance(val, np.ndarray) else copy.deepcopy(val)
+        if snap["proprio"]:
+            return {k: (v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)) for k, v in snap["proprio"].items()}
+        return self.env.env._get_observations()
+
     def _capture_play_checkpoint(self) -> dict:
         with self._teleop_lock:
             g = float(self.teleop_input["gripper"])
         return {
-            "sim_state": self.env.sim.get_state().flatten().copy(),
+            "full_snap": self._capture_full_sim_snapshot(),
             "step_count": int(self.step_count),
             "gripper": g,
             "play_goal_since": list(self.play_goal_since),
@@ -628,6 +830,7 @@ class StudioEngine:
         frame = {
             "type": "tick",
             "play_mode": True,
+            "play_epoch": self.play_epoch,
             "teleop_state": "paused",
             "step_count": self.step_count,
             "bodies": self._build_body_poses(),
@@ -768,6 +971,7 @@ class StudioEngine:
         frame = {
             "type": "tick",
             "play_mode": True,
+            "play_epoch": self.play_epoch,
             "teleop_state": teleop_state,
             "step_count": self.step_count,
             "bodies": self._build_body_poses(),
@@ -832,10 +1036,18 @@ class StudioEngine:
                     changed = True
         return result
 
-    def _detect_containing_region(self, obj_name: str, obj_pos: np.ndarray) -> str | None:
-        """Detect if a free-joint object currently sits inside a known container/drawer site."""
+    def _detect_containing_region(self, obj_name: str, obj_pos: np.ndarray, obj_bid: int = -1) -> str | None:
+        """Detect if a free-joint object currently sits on a surface site or inside a container/drawer site."""
         m = self.env.sim.model
         d = self.env.sim.data
+        core = getattr(self.env, "env", None)
+        obj_states = getattr(core, "object_states_dict", None) if core is not None else None
+        z_bounds = _body_world_z_bounds(m, d, obj_bid) if obj_bid >= 0 else None
+        obj_z_min = z_bounds[0] if z_bounds is not None else None
+
+        best_site: str | None = None
+        best_key: tuple[int, float] | None = None
+
         spec_items = (self.current_spec or {}).get("items", [])
         for it in spec_items:
             if it["name"] == obj_name:
@@ -851,14 +1063,26 @@ class StudioEngine:
                 spos = d.site_xpos[sid]
                 smat = d.site_xmat[sid].reshape(3, 3)
                 ssize = m.site_size[sid]
-                local = smat.T @ (obj_pos - spos)
-                # Drawer/container sites are boxes in local site frame; add gentle margin
-                hx = max(float(ssize[0]), 0.06) + 0.03
-                hy = max(float(ssize[1]), 0.06) + 0.03
-                hz = max(float(ssize[2]), 0.04) + 0.04
-                if abs(local[0]) <= hx and abs(local[1]) <= hy and abs(local[2]) <= hz:
-                    return full_site
-        return None
+
+                # Prefer exact native LIBERO predicate match when available
+                pred_hit = False
+                if obj_states is not None and obj_name in obj_states and full_site in obj_states:
+                    is_surface = rname.endswith("top_side") or rname.endswith("cook_region")
+                    pred_name = "on" if is_surface else "in"
+                    try:
+                        pred_hit = bool(core._eval_predicate([pred_name, obj_name, full_site]))
+                    except Exception:
+                        pred_hit = False
+
+                geom_hit, score = _match_site_region(spos, smat, ssize, rname, obj_pos, obj_z_min)
+                if pred_hit or geom_hit:
+                    # Rank native predicate matches ahead of geometry-only (hovering) matches
+                    rank_score = score if math.isfinite(score) else float(np.linalg.norm(obj_pos - spos))
+                    key = (0 if pred_hit else 1, rank_score)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_site = full_site
+        return best_site
 
     def _find_objects_carried_by_bodies(self, carrier_body_ids: set[int]) -> list[tuple[str, int, int]]:
         """Find free-joint objects resting inside sites of or contacting any body in carrier_body_ids."""
@@ -871,7 +1095,7 @@ class StudioEngine:
             if int(m.site_bodyid[s]) in carrier_body_ids:
                 sname = m.site_id2name(s) or ""
                 if not sname.endswith("default_site"):
-                    carrier_sites.append(s)
+                    carrier_sites.append((s, sname))
         # Collect bodies in direct MuJoCo contact with carrier_body_ids
         contact_bodies = set()
         for ci in range(int(d.ncon)):
@@ -900,16 +1124,15 @@ class StudioEngine:
                 continue
             pos = d.body_xpos[bid]
             hit = bid in contact_bodies
-            if not hit:
-                for sid in carrier_sites:
+            if not hit and carrier_sites:
+                zb = _body_world_z_bounds(m, d, bid)
+                obj_z_min = zb[0] if zb is not None else None
+                for sid, sname in carrier_sites:
                     spos = d.site_xpos[sid]
                     smat = d.site_xmat[sid].reshape(3, 3)
                     ssize = m.site_size[sid]
-                    local = smat.T @ (pos - spos)
-                    hx = max(float(ssize[0]), 0.06) + 0.04
-                    hy = max(float(ssize[1]), 0.06) + 0.04
-                    hz = max(float(ssize[2]), 0.04) + 0.05
-                    if abs(local[0]) <= hx and abs(local[1]) <= hy and abs(local[2]) <= hz:
+                    matched, _ = _match_site_region(spos, smat, ssize, sname, pos, obj_z_min)
+                    if matched:
                         hit = True
                         break
             if hit:
@@ -957,7 +1180,7 @@ class StudioEngine:
                 yaw = quat_wxyz_to_yaw(quat)
                 quat_out = [round(float(v), 5) for v in quat]
                 if qadr >= 0:
-                    inside_region = self._detect_containing_region(name, pos)
+                    inside_region = self._detect_containing_region(name, pos, obj_bid=bid)
             result.append({
                 "name": name,
                 "type": item["type"],
@@ -1153,9 +1376,16 @@ class StudioEngine:
 
     def _state_payload(self, include_geometry: bool = False, cam_size: int = 256, extra_cam: str | None = None, shadows: bool = True) -> dict:
         arena = ARENA_BY_ID.get((self.current_spec or {}).get("arena_id", "tabletop"), ARENA_BY_ID["tabletop"])
+        goal_status = self._eval_goals()
+        if self.play_mode:
+            for idx, g in enumerate(goal_status.get("goals") or []):
+                if idx < len(self.play_goal_since):
+                    g["attainment_step"] = self.play_goal_since[idx]
+            goal_status["all_attainment_step"] = self.play_all_success_step
         payload = {
             "mode": self.mode,
             "play_mode": self.play_mode,
+            "play_epoch": self.play_epoch,
             "meta": self.current_meta,
             "spec": self.current_spec,
             "arena": arena,
@@ -1164,7 +1394,7 @@ class StudioEngine:
             "bodies": self._build_body_poses(),
             "items": self._extract_items_runtime(),
             "joints": self._extract_articulated_joints(),
-            "goal_status": self._eval_goals(),
+            "goal_status": goal_status,
             "play_stats": self._play_stats_summary(),
             "play_history": self._play_history_summary(),
             "cameras": self._render_cameras(size=cam_size, extra_cam=extra_cam, shadows=False),
@@ -1274,8 +1504,9 @@ class StudioEngine:
                         d.qpos[qadr + 2] = float(item["z"])
                     if isinstance(item.get("quat"), list) and len(item["quat"]) == 4:
                         d.qpos[qadr + 3 : qadr + 7] = [float(v) for v in item["quat"]]
-                    else:
-                        d.qpos[qadr + 3 : qadr + 7] = yaw_to_quat_wxyz(float(item.get("yaw", 0.0)))
+                    # Note: when no saved `quat` is present (e.g. newly added object), preserve
+                    # env.reset()'s native upright + yaw-rotated quaternion instead of overwriting
+                    # with pure-Z yaw (which would tip HOPE cans/bottles sideways).
                     free_found = True
                     break
             if not free_found and int(m.body_parentid[bid]) == 0:
@@ -1381,10 +1612,12 @@ class StudioEngine:
                     c_old = d.qpos[c_qadr : c_qadr + 3].copy()
                     c_new = new_pos + rot_delta @ (c_old - old_pos)
                     d.qpos[c_qadr : c_qadr + 3] = c_new
-                    # Rotate object yaw by same delta yaw
-                    old_yaw = quat_wxyz_to_yaw(d.qpos[c_qadr + 3 : c_qadr + 7])
+                    # Rotate carried object around world Z while preserving its upright/roll/pitch tilt
                     dyaw = math.atan2(rot_delta[1, 0], rot_delta[0, 0])
-                    d.qpos[c_qadr + 3 : c_qadr + 7] = yaw_to_quat_wxyz(old_yaw + dyaw)
+                    d.qpos[c_qadr + 3 : c_qadr + 7] = _quat_mul_wxyz(
+                        yaw_to_quat_wxyz(dyaw),
+                        d.qpos[c_qadr + 3 : c_qadr + 7],
+                    )
                     d.qvel[c_dof : c_dof + 6] = 0.0
                 if carried:
                     self.env.sim.forward()
@@ -1473,6 +1706,13 @@ class StudioEngine:
         if qadr < 0:
             raise ValueError("只能将可抓取物体 (Object) 放入抽屉或容器")
 
+        # Measure object vertical extent in its CURRENT orientation so we preserve upright pose
+        # and avoid clipping into the target surface/floor.
+        obj_bounds = _body_world_z_bounds(m, d, bid)
+        cur_z = float(d.body_xpos[bid][2])
+        z_bottom_off = max(0.0, cur_z - obj_bounds[0]) if obj_bounds is not None else 0.04
+        z_top_off = max(0.0, obj_bounds[1] - cur_z) if obj_bounds is not None else 0.04
+
         # Resolve target site (or target body if placing directly on an object like plate_1)
         try:
             sid = m.site_name2id(target_site)
@@ -1481,16 +1721,38 @@ class StudioEngine:
         if sid >= 0:
             spos = d.site_xpos[sid].copy()
             smat = d.site_xmat[sid].reshape(3, 3)
-            site_yaw = math.atan2(float(smat[1, 0]), float(smat[0, 0]))
-            z_off = 0.04 if target_site.endswith("top_side") else 0.008
-            d.qpos[qadr : qadr + 3] = [float(spos[0]), float(spos[1]), float(spos[2]) + z_off]
-            d.qpos[qadr + 3 : qadr + 7] = yaw_to_quat_wxyz(site_yaw)
+            ssize = m.site_size[sid]
+            site_world_half_z = float(np.sum(np.abs(smat[2, :]) * ssize[:3]))
+            is_surface = (
+                target_site.endswith("top_side")
+                or target_site.endswith("cook_region")
+                or site_world_half_z <= 0.01
+            )
+            if is_surface:
+                surface_z = float(spos[2]) + site_world_half_z
+                z_place = surface_z + z_bottom_off + 0.006
+            else:
+                floor_z = float(spos[2]) - site_world_half_z
+                ceil_z = float(spos[2]) + site_world_half_z
+                z_place = floor_z + z_bottom_off + 0.006
+                obj_height = z_bottom_off + z_top_off
+                site_height = ceil_z - floor_z
+                if obj_height < site_height and (z_place + z_top_off) > ceil_z - 0.002:
+                    z_place = ceil_z - z_top_off - 0.002
+            d.qpos[qadr : qadr + 3] = [float(spos[0]), float(spos[1]), float(z_place)]
+            # Preserve existing object orientation (do NOT overwrite with pure-Z yaw, which tips
+            # upright LIBERO/HOPE objects like alphabet_soup, milk, ketchup sideways).
         else:
             tbid = _find_item_body_id(m, target_site)
             if tbid < 0:
                 raise ValueError(f"Unknown target region or item: {target_site}")
             tpos = d.body_xpos[tbid].copy()
-            d.qpos[qadr : qadr + 3] = [float(tpos[0]), float(tpos[1]), float(tpos[2]) + 0.05]
+            t_bounds = _body_world_z_bounds(m, d, tbid)
+            if t_bounds is not None:
+                z_place = float(t_bounds[1]) + z_bottom_off + 0.008
+            else:
+                z_place = float(tpos[2]) + max(0.05, z_bottom_off + 0.01)
+            d.qpos[qadr : qadr + 3] = [float(tpos[0]), float(tpos[1]), float(z_place)]
         d.qvel[dofadr : dofadr + 6] = 0.0
         self.env.sim.forward()
         for _ in range(max(5, min(int(settle_steps), 60))):
@@ -1654,7 +1916,10 @@ class StudioEngine:
     def op_play_start(self, cam_size: int = 256) -> dict:
         if self.env is None:
             raise RuntimeError("No active scene")
+        with self._teleop_lock:
+            self.play_epoch += 1
         self._clear_teleop_input()
+        self._flush_sse_queues()
         self.play_snapshot = self.env.sim.get_state().flatten().copy()
         self.last_obs = self._restore_env_to_snapshot(self.play_snapshot)
         self.play_mode = True
@@ -1664,7 +1929,10 @@ class StudioEngine:
     def _restore_play_snapshot(self):
         if self.env is None or self.play_snapshot is None:
             raise RuntimeError("No play snapshot to restore")
+        with self._teleop_lock:
+            self.play_epoch += 1
         self._clear_teleop_input()
+        self._flush_sse_queues()
         self.last_obs = self._restore_env_to_snapshot(self.play_snapshot)
         self._reset_play_tracking()
 
@@ -1678,11 +1946,14 @@ class StudioEngine:
             self._restore_play_snapshot()
         self.play_mode = False
         self.play_snapshot = None
+        self.play_undo_stack = []
+        self.play_redo_stack = []
         return self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
 
     def _apply_play_checkpoint(self, cp: dict):
-        """Instantly restore MuJoCo state, virtual setpoint, gripper, and goal tracking to a pause checkpoint."""
+        """Instantly restore exact MuJoCo, controller, gripper, Observable phase, and goal tracking to a checkpoint."""
         with self._teleop_lock:
+            self.play_epoch += 1
             self.teleop_input["pos"] = [0.0, 0.0, 0.0]
             self.teleop_input["rot"] = [0.0, 0.0, 0.0]
             self.teleop_input["wait"] = False
@@ -1691,15 +1962,9 @@ class StudioEngine:
         self.teleop_settle_remaining = 0
         self.teleop_was_moving = False
         self.teleop_is_running = False
+        self._flush_sse_queues()
 
-        obs = self.env.set_init_state(cp["sim_state"])
-        try:
-            ctrl = self.env.env.robots[0].controller
-            ctrl.update(force=True)
-            if hasattr(ctrl, "reset_goal"):
-                ctrl.reset_goal()
-        except Exception:
-            pass
+        obs = self._restore_full_sim_snapshot(cp["full_snap"])
         self.last_obs = obs
         self.step_count = int(cp["step_count"])
         self.play_goal_since = list(cp["play_goal_since"])
@@ -1788,8 +2053,8 @@ class StudioEngine:
         out_dir = REPLAYS_DIR / folder_name
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save live sim state so we can seamlessly resume play after deterministic replay rendering
-        live_state = self.env.sim.get_state().flatten().copy()
+        # Save complete live state so we can seamlessly resume play after deterministic replay rendering
+        live_full = self._capture_full_sim_snapshot()
         live_obs = self.last_obs
         live_tpos = self.teleop_target_pos.copy() if self.teleop_target_pos is not None else None
         live_tquat = self.teleop_target_quat.copy() if self.teleop_target_quat is not None else None
@@ -1835,8 +2100,8 @@ class StudioEngine:
                 replay_verified_success = False
         finally:
             recording = replay_writer.close()
-            # Always restore live play state so user's session isn't disrupted
-            self._restore_env_to_snapshot(live_state)
+            # Always restore complete live play state so user's session stays bit-consistent
+            self._restore_full_sim_snapshot(live_full)
             self.last_obs = live_obs
             self.teleop_target_pos = live_tpos
             self.teleop_target_quat = live_tquat
@@ -1876,7 +2141,8 @@ class StudioEngine:
             targets_v2 = goal_details
 
         wall_elapsed = round(max(0.0, time.monotonic() - self.play_started_wall), 2)
-        replay_verified = bool(max_eef_diff < 1e-4)
+        success_matches = (not stats["all_goals_satisfied"]) or bool(replay_verified_success)
+        replay_verified = bool(max_eef_diff < 5e-4 and success_matches)
         traj_payload = {
             "format": "wujie-libero-teleop-replay-v1",
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),

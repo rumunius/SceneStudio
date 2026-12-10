@@ -27,6 +27,7 @@ const state = {
   busy: false,
   stepping: false,
   teleopState: 'paused',
+  playEpoch: 0,
   lastPlayRun: null,
 };
 
@@ -674,6 +675,9 @@ function syncPlayModeUI(isPlay) {
 
 function applyStateUpdate(data) {
   state.sceneData = data;
+  if (typeof data.play_epoch === 'number') {
+    state.playEpoch = data.play_epoch;
+  }
   syncPlayModeUI(Boolean(data.play_mode));
   if (data.spec && !state.playMode) {
     state.spec = structuredClone(data.spec);
@@ -1624,6 +1628,29 @@ async function addAssetToScene(asset) {
 }
 
 // --- Continuous 20Hz Real-Time Teleop (SSE Stream + Input-Gated Control) ---
+// Map physical KeyboardEvent.code -> canonical key so Windows Chinese IME / CapsLock never breaks controls
+const TELEOP_CODE_TO_KEY = {
+  KeyW: 'w',
+  KeyS: 's',
+  KeyA: 'a',
+  KeyD: 'd',
+  KeyR: 'r',
+  KeyF: 'f',
+  KeyQ: 'q',
+  KeyE: 'e',
+  KeyC: 'c',
+  KeyZ: 'z',
+  KeyX: 'x',
+  ArrowLeft: 'arrowleft',
+  ArrowRight: 'arrowright',
+  ArrowUp: 'arrowup',
+  ArrowDown: 'arrowdown',
+};
+
+function resolveTeleopKey(e) {
+  return TELEOP_CODE_TO_KEY[e.code] || (e.key ? e.key.toLowerCase() : '');
+}
+
 const TELEOP_KEY_MAP = {
   w: { axis: 0, sign: -1, wasd: true },
   s: { axis: 0, sign: 1, wasd: true },
@@ -1679,6 +1706,7 @@ function computeTeleopPayload() {
     wait,
     cam_size: getDesiredCamSize(),
     driver_mode: Boolean(state.driverModeActive),
+    epoch: state.playEpoch,
   };
 }
 
@@ -1743,6 +1771,7 @@ function clearTeleopInput({ sendZero = true } = {}) {
 
 function applyTeleopFrame(frame) {
   if (!state.playMode || !state.sceneData) return;
+  if (typeof frame.play_epoch === 'number' && frame.play_epoch !== state.playEpoch) return;
 
   // Queue smooth 60 FPS interpolation targets for 3D bodies
   const now = performance.now();
@@ -1835,6 +1864,7 @@ async function performPlayHistory(action) {
     showToast('请先松手停表后再撤回 / 重做');
     return;
   }
+  clearTeleopInput({ sendZero: false });
   const endpoint = action === 'undo' ? '/api/play/undo' : '/api/play/redo';
   state.busy = true;
   updatePlayHistoryButtons(state.sceneData?.play_history);
@@ -1887,7 +1917,17 @@ async function saveCurrentReplay() {
       project_label: state.activeProject?.label || state.sceneData?.meta?.label || 'scene',
     });
     const statusEl = document.getElementById('teleop-replay-status');
-    const verified = res.summary?.replay_verified ? '✅ 复现一致' : '⚠ 存在微小数值偏差';
+    const diffMm = ((res.summary?.replay_max_eef_diff_m ?? 0) * 1000).toFixed(2);
+    const liveOk = Boolean(res.summary?.all_goals_satisfied);
+    const repOk = Boolean(res.summary?.replay_verified_success);
+    let verified = `✅ 复现一致 (最大误差 ${diffMm}mm)`;
+    if (!res.summary?.replay_verified) {
+      if (liveOk && !repOk) {
+        verified = `❌ 回放复现失败：目标未一致达成 (最大误差 ${diffMm}mm)`;
+      } else {
+        verified = `⚠ 回放存在数值偏差 (最大误差 ${diffMm}mm)`;
+      }
+    }
     const mp4Info = res.files?.mp4 ? 'replay.mp4 + ' : '';
     if (statusEl) {
       statusEl.classList.remove('hidden');
@@ -1898,7 +1938,9 @@ async function saveCurrentReplay() {
     showToast('保存回放失败: ' + err.message);
   } finally {
     setLoading(false);
+    updateTeleopStatePill('paused');
     updateSaveReplayButtons(state.sceneData?.step_count ?? 0);
+    updatePlayHistoryButtons(state.sceneData?.play_history);
   }
 }
 
@@ -2468,7 +2510,7 @@ window.addEventListener('keyup', (e) => {
     updateAltUninvertBadge(false);
     if (state.playMode) sendTeleopInput(false);
   }
-  const k = e.key.toLowerCase();
+  const k = resolveTeleopKey(e);
   if (teleopCtrl.keys.has(k)) {
     teleopCtrl.keys.delete(k);
     if (state.playMode) sendTeleopInput(false);
@@ -2532,7 +2574,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (state.playMode && document.getElementById('chk-kbd-teleop').checked) {
-    const k = e.key.toLowerCase();
+    const k = resolveTeleopKey(e);
     if (TELEOP_KEY_MAP[k] || k === 'c') {
       e.preventDefault();
       teleopCtrl.shift = Boolean(e.shiftKey);
