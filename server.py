@@ -451,6 +451,7 @@ class StudioEngine:
         self.play_redo_stack: list[dict] = []
         self.play_goal_since: list[int | None] = []
         self.play_all_success_step: int | None = None
+        self.play_cached_goal_status: dict | None = None
         self.play_started_wall = 0.0
 
         self._worker = threading.Thread(target=self._loop, daemon=True)
@@ -640,6 +641,7 @@ class StudioEngine:
         self.play_redo_stack = []
         self.play_goal_since = []
         self.play_all_success_step = None
+        self.play_cached_goal_status = None
         if self.env is not None:
             try:
                 self.env.close()
@@ -736,6 +738,17 @@ class StudioEngine:
             return {k: (v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)) for k, v in snap["proprio"].items()}
         return self.env.env._get_observations()
 
+    def _current_play_goal_status(self) -> dict:
+        if self.play_cached_goal_status is not None:
+            goal_status = copy.deepcopy(self.play_cached_goal_status)
+        else:
+            goal_status = self._eval_goals()
+        for idx, g in enumerate(goal_status.get("goals") or []):
+            if idx < len(self.play_goal_since):
+                g["attainment_step"] = self.play_goal_since[idx]
+        goal_status["all_attainment_step"] = self.play_all_success_step
+        return goal_status
+
     def _capture_play_checkpoint(self) -> dict:
         with self._teleop_lock:
             g = float(self.teleop_input["gripper"])
@@ -745,6 +758,7 @@ class StudioEngine:
             "gripper": g,
             "play_goal_since": list(self.play_goal_since),
             "play_all_success_step": self.play_all_success_step,
+            "goal_status": self._current_play_goal_status(),
         }
 
     def _push_play_checkpoint_if_changed(self):
@@ -772,6 +786,7 @@ class StudioEngine:
         self.play_redo_stack = []
         self.play_goal_since = [None] * n_goals
         self.play_all_success_step = None
+        self.play_cached_goal_status = None
         self.play_started_wall = time.monotonic()
         self.step_count = 0
         if self.last_obs is not None:
@@ -822,11 +837,7 @@ class StudioEngine:
             return
         self._push_play_checkpoint_if_changed()
         cam_size = 128 if inp.get("driver_mode") else int(inp.get("cam_size", 256))
-        goal_status = self._eval_goals()
-        for idx, g in enumerate(goal_status.get("goals") or []):
-            if idx < len(self.play_goal_since):
-                g["attainment_step"] = self.play_goal_since[idx]
-        goal_status["all_attainment_step"] = self.play_all_success_step
+        goal_status = self._current_play_goal_status()
         frame = {
             "type": "tick",
             "play_mode": True,
@@ -929,6 +940,7 @@ class StudioEngine:
         sim_ms = (time.perf_counter() - sim_t0) * 1000.0
         self.last_obs = obs
         self.step_count += 1
+        self.play_cached_goal_status = None
         if self.play_redo_stack:
             self.play_redo_stack.clear()
 
@@ -1376,12 +1388,7 @@ class StudioEngine:
 
     def _state_payload(self, include_geometry: bool = False, cam_size: int = 256, extra_cam: str | None = None, shadows: bool = True) -> dict:
         arena = ARENA_BY_ID.get((self.current_spec or {}).get("arena_id", "tabletop"), ARENA_BY_ID["tabletop"])
-        goal_status = self._eval_goals()
-        if self.play_mode:
-            for idx, g in enumerate(goal_status.get("goals") or []):
-                if idx < len(self.play_goal_since):
-                    g["attainment_step"] = self.play_goal_since[idx]
-            goal_status["all_attainment_step"] = self.play_all_success_step
+        goal_status = self._current_play_goal_status() if self.play_mode else self._eval_goals()
         payload = {
             "mode": self.mode,
             "play_mode": self.play_mode,
@@ -1948,6 +1955,7 @@ class StudioEngine:
         self.play_snapshot = None
         self.play_undo_stack = []
         self.play_redo_stack = []
+        self.play_cached_goal_status = None
         return self._state_payload(include_geometry=False, cam_size=max(128, min(int(cam_size), 512)), shadows=False)
 
     def _apply_play_checkpoint(self, cp: dict):
@@ -1969,6 +1977,7 @@ class StudioEngine:
         self.step_count = int(cp["step_count"])
         self.play_goal_since = list(cp["play_goal_since"])
         self.play_all_success_step = cp["play_all_success_step"]
+        self.play_cached_goal_status = copy.deepcopy(cp.get("goal_status"))
         self.teleop_target_pos = np.asarray(obs["robot0_eef_pos"], dtype=np.float64).copy()
         self.teleop_target_quat = np.asarray(obs["robot0_eef_quat"], dtype=np.float64).copy()
 
@@ -2055,6 +2064,7 @@ class StudioEngine:
 
         # Save complete live state so we can seamlessly resume play after deterministic replay rendering
         live_full = self._capture_full_sim_snapshot()
+        live_goal_status = self._current_play_goal_status()
         live_obs = self.last_obs
         live_tpos = self.teleop_target_pos.copy() if self.teleop_target_pos is not None else None
         live_tquat = self.teleop_target_quat.copy() if self.teleop_target_quat is not None else None
@@ -2102,6 +2112,7 @@ class StudioEngine:
             recording = replay_writer.close()
             # Always restore complete live play state so user's session stays bit-consistent
             self._restore_full_sim_snapshot(live_full)
+            self.play_cached_goal_status = live_goal_status
             self.last_obs = live_obs
             self.teleop_target_pos = live_tpos
             self.teleop_target_quat = live_tquat
