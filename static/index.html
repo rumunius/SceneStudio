@@ -36,8 +36,8 @@
         <input id="chk-driver-mode" type="checkbox" /> 🥽 驾驶员模式
       </label>
       <button id="btn-play-start" class="btn btn-play">▶ 试玩 (Play)</button>
-      <button id="btn-play-undo" class="btn hidden" title="停表时撤回至上一次停表快照 (U)" disabled>↶ 撤回 (U)</button>
-      <button id="btn-play-redo" class="btn hidden" title="停表时重做上一次撤回 (I)" disabled>↷ 重做 (I)</button>
+      <button id="btn-play-undo" class="btn hidden" title="停表时撤回至上一次停表快照 (Z)" disabled>↶ 撤回 (Z)</button>
+      <button id="btn-play-redo" class="btn hidden" title="停表时重做上一次撤回 (X)" disabled>↷ 重做 (X)</button>
       <button id="btn-play-save-replay" class="btn btn-accent hidden" title="保存本次试玩回放（replay.mp4 带步数水印 + trajectory-steps.jsonl + 元数据，独立存于 replays/）" disabled>💾 保存回放</button>
       <button id="btn-play-reset" class="btn btn-warn hidden" title="瞬间恢复到进入试玩时的初始状态">↺ 重开本局</button>
       <button id="btn-play-stop" class="btn btn-danger hidden" title="退出试玩并还原所有物品与机械臂">■ 退出并还原</button>
@@ -65,8 +65,8 @@
         <span id="driver-project-label" class="driver-project-label">-</span>
       </div>
       <div class="driver-actions">
-        <button id="btn-driver-undo" class="btn" title="停表时撤回至上一次停表快照 (U)" disabled>↶ 撤回 (U)</button>
-        <button id="btn-driver-redo" class="btn" title="停表时重做上一次撤回 (I)" disabled>↷ 重做 (I)</button>
+        <button id="btn-driver-undo" class="btn" title="停表时撤回至上一次停表快照 (Z)" disabled>↶ 撤回 (Z)</button>
+        <button id="btn-driver-redo" class="btn" title="停表时重做上一次撤回 (X)" disabled>↷ 重做 (X)</button>
         <button id="btn-driver-save-replay" class="btn btn-accent" title="保存本次试玩回放（replay.mp4 带步数水印 + trajectory-steps.jsonl + 元数据，独立存于 replays/）" disabled>💾 保存回放</button>
         <button id="btn-driver-reset" class="btn btn-warn" title="瞬间恢复到进入试玩时的初始状态">↺ 重开本局</button>
         <button id="btn-driver-exit-zen" class="btn" title="退出驾驶员禅模式并恢复 3D 编辑器视角 (Esc)">👁 退出驾驶员视图 (Esc)</button>
@@ -252,8 +252,8 @@
             <span><kbd>Q</kbd>/<kbd>E</kbd> Yaw</span>
             <span><kbd>↑↓←→</kbd> 姿态</span>
             <span><kbd>Space</kbd> 夹爪</span>
-            <span><kbd>P</kbd> 按住落稳</span>
-            <span><kbd>U</kbd>/<kbd>I</kbd> 撤回/重做</span>
+            <span><kbd>C</kbd> 按住落稳</span>
+            <span><kbd>Z</kbd>/<kbd>X</kbd> 撤回/重做</span>
           </div>
         </div>
         <div class="teleop-grid" id="teleop-controls">
@@ -269,7 +269,7 @@
           <button class="btn btn-sm" data-act="0,0,0,1,0,0">↶ 左滚 (←)</button>
           <button class="btn btn-sm" data-act="0,0,0,0,1,0">⤵ 俯 Pitch (↑)</button>
           <button class="btn btn-sm" data-act="0,0,0,-1,0,0">↷ 右滚 (→)</button>
-          <button class="btn btn-sm" id="btn-wait-step" title="按住保持位姿并推进物理仿真 (P)">⏸ 按住落稳 (P)</button>
+          <button class="btn btn-sm" id="btn-wait-step" title="按住保持位姿并推进物理仿真 (C)">⏸ 按住落稳 (C)</button>
           <button class="btn btn-sm" data-act="0,0,0,0,-1,0">⤴ 仰 Pitch (↓)</button>
           <span></span>
         </div>

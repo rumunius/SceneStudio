@@ -546,13 +546,13 @@ function updatePlayHistoryButtons(playHistory) {
     const btn = document.getElementById(id);
     if (!btn) continue;
     btn.disabled = !canUndo;
-    btn.textContent = undoCount > 0 ? `↶ 撤回 (${undoCount}) [U]` : '↶ 撤回 (U)';
+    btn.textContent = undoCount > 0 ? `↶ 撤回 (${undoCount}) [Z]` : '↶ 撤回 (Z)';
   }
   for (const id of ['btn-play-redo', 'btn-driver-redo']) {
     const btn = document.getElementById(id);
     if (!btn) continue;
     btn.disabled = !canRedo;
-    btn.textContent = redoCount > 0 ? `↷ 重做 (${redoCount}) [I]` : '↷ 重做 (I)';
+    btn.textContent = redoCount > 0 ? `↷ 重做 (${redoCount}) [X]` : '↷ 重做 (X)';
   }
 }
 
@@ -645,7 +645,7 @@ function syncPlayModeUI(isPlay) {
   const hud = document.getElementById('hud-hint');
   if (hud) {
     hud.textContent = state.playMode
-      ? '▶ 20Hz 实时遥操：按住 WASD(斜向) · R/F 升降 · Q/E Yaw · ↑↓←→ 姿态 · Space 夹爪 · Shift 屏息 ×0.25 · 停表按 U 撤回 / I 重做'
+      ? '▶ 20Hz 实时遥操：按住 WASD(斜向) · R/F 升降 · Q/E Yaw · ↑↓←→ 姿态 · Space 夹爪 · Shift 屏息 ×0.25 · 停表按 Z 撤回 / X 重做'
       : '✎ 编辑模式 (Edit Mode)：左键旋转 · 右键平移 · 滚轮缩放 · 点击物品拖放 XYZ 手柄 · W 移动 / E 旋转 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存';
   }
   if (state.playMode) {
@@ -1670,7 +1670,7 @@ function computeTeleopPayload() {
   for (let i = 0; i < 6; i++) {
     vec[i] = Math.max(-1, Math.min(1, vec[i]));
   }
-  const wait = teleopCtrl.keys.has('p') || teleopCtrl.pointerWait;
+  const wait = teleopCtrl.keys.has('c') || teleopCtrl.pointerWait;
   return {
     pos: vec.slice(0, 3),
     rot: vec.slice(3, 6),
@@ -2533,7 +2533,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (state.playMode && document.getElementById('chk-kbd-teleop').checked) {
     const k = e.key.toLowerCase();
-    if (TELEOP_KEY_MAP[k] || k === 'p') {
+    if (TELEOP_KEY_MAP[k] || k === 'c') {
       e.preventDefault();
       teleopCtrl.shift = Boolean(e.shiftKey);
       teleopCtrl.alt = Boolean(e.altKey);
@@ -2554,10 +2554,10 @@ window.addEventListener('keydown', (e) => {
       }
       return;
     }
-    if (k === 'u' || k === 'i') {
+    if (k === 'z' || k === 'x') {
       e.preventDefault();
       if (!e.repeat) {
-        performPlayHistory(k === 'u' ? 'undo' : 'redo');
+        performPlayHistory(k === 'z' ? 'undo' : 'redo');
       }
       return;
     }
