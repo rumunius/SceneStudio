@@ -1032,3 +1032,406 @@ body.play-mode.driver-mode .teleop-telemetry {
   color: #b7f5c4;
   word-break: break-all;
 }
+
+/* --- Xbox / XInput Gamepad Cockpit & Progressive-Disclosure Settings Dialog --- */
+.gp-entry-btn.connected {
+  border-color: rgba(46, 160, 67, 0.7);
+  background: rgba(46, 160, 67, 0.16);
+  color: #9bf5ae;
+}
+
+.driver-gamepad-strip {
+  display: none;
+}
+
+/* When gamepad is active in Driver Mode, cleanly replace keyboard cheat sheet with compact cockpit strip */
+body.play-mode.driver-mode.gamepad-active .driver-hud-strip {
+  display: none !important;
+}
+
+body.play-mode.driver-mode.gamepad-active .driver-gamepad-strip {
+  grid-area: keys;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gp-cockpit-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid #35415e;
+  color: #dce5fa;
+  white-space: nowrap;
+}
+
+.gp-pill-btn {
+  cursor: pointer;
+  color: #bcd6ff;
+  border-color: rgba(76, 141, 255, 0.5);
+  background: rgba(76, 141, 255, 0.14);
+}
+.gp-pill-btn:hover {
+  background: rgba(76, 141, 255, 0.25);
+}
+
+.gp-pill.frame-world {
+  border-color: rgba(76, 141, 255, 0.65);
+  background: rgba(76, 141, 255, 0.18);
+  color: #cfe0ff;
+}
+.gp-pill.frame-wrist-horiz {
+  border-color: rgba(34, 211, 238, 0.7);
+  background: rgba(34, 211, 238, 0.18);
+  color: #bdf4ff;
+}
+.gp-pill.frame-wrist-3d {
+  border-color: rgba(168, 85, 247, 0.75);
+  background: rgba(168, 85, 247, 0.2);
+  color: #e7c8ff;
+}
+.gp-pill.frame-wrist-cockpit {
+  border-color: rgba(245, 158, 11, 0.8);
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+}
+.gp-pill.precision-on {
+  border-color: #f0b429;
+  background: rgba(210, 153, 34, 0.28);
+  color: #fff0b8;
+}
+.gp-pill-alert {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.24);
+  color: #fde68a;
+}
+
+.gp-cockpit-hint {
+  font-size: 11px;
+  color: #9ba6c2;
+  line-height: 1.45;
+}
+.gp-cockpit-hint kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #0d111a;
+  border: 1px solid #394460;
+  color: #e5ecff;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.gp-reset-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: #ffe08a;
+}
+.gp-reset-progress progress {
+  flex: 1;
+  height: 7px;
+  accent-color: var(--warn);
+}
+
+/* Dual-camera frame alignment borders in Driver Mode (Gamepad active) */
+body.play-mode.driver-mode.gamepad-active[data-gp-frame="world"] #fig-cam-agentview {
+  border-color: #4c8dff;
+  box-shadow: 0 0 0 1px rgba(76, 141, 255, 0.55), 0 0 24px rgba(76, 141, 255, 0.22), 0 16px 44px rgba(0, 0, 0, 0.65);
+}
+body.play-mode.driver-mode.gamepad-active[data-gp-frame="wrist_horiz"] #fig-cam-wrist {
+  border-color: #22d3ee;
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.55), 0 0 24px rgba(34, 211, 238, 0.22), 0 16px 44px rgba(0, 0, 0, 0.65);
+}
+body.play-mode.driver-mode.gamepad-active[data-gp-frame="wrist_3d"] #fig-cam-wrist {
+  border-color: #a855f7;
+  box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.6), 0 0 26px rgba(168, 85, 247, 0.26), 0 16px 44px rgba(0, 0, 0, 0.65);
+}
+body.play-mode.driver-mode.gamepad-active[data-gp-frame="wrist_cockpit"] #fig-cam-wrist {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.65), 0 0 26px rgba(245, 158, 11, 0.28), 0 16px 44px rgba(0, 0, 0, 0.65);
+}
+
+/* Native <dialog> Settings Modal (Modern Web Guidance compliant) */
+dialog.gp-dialog {
+  color-scheme: dark;
+  accent-color: var(--accent);
+  width: min(560px, 94vw);
+  max-height: 88dvh;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+dialog.gp-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.gp-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.gp-dialog::backdrop {
+  background: rgba(6, 8, 14, 0.72);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.gp-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+.gp-dialog-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #f0f4ff;
+}
+
+.gp-dialog-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.gp-conn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.gp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.gp-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.3px;
+}
+
+.gp-preset-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+@media (max-width: 520px) {
+  .gp-preset-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.gp-preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.gp-preset-card:hover {
+  border-color: #4b5a7d;
+}
+.gp-preset-card.selected {
+  border-color: var(--accent);
+  background: rgba(76, 141, 255, 0.16);
+}
+.gp-preset-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #eef3ff;
+}
+.gp-preset-card-desc {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.gp-quick-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.gp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gp-disclosure {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(12, 14, 20, 0.55);
+  overflow: hidden;
+}
+.gp-disclosure summary {
+  padding: 9px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: #cdd8f2;
+  user-select: none;
+}
+.gp-disclosure summary:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+.gp-disclosure[open] summary {
+  border-bottom: 1px solid var(--border);
+}
+
+.gp-keymap-table {
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+}
+.gp-keymap-row {
+  display: grid;
+  grid-template-columns: 136px 1fr;
+  gap: 8px;
+  align-items: baseline;
+}
+.gp-keymap-key {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: #b7d2ff;
+  font-weight: 600;
+}
+.gp-keymap-sep {
+  border: none;
+  border-top: 1px dashed var(--border);
+  margin: 4px 0;
+}
+
+.gp-advanced-body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.gp-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.gp-slider-row input[type="range"] {
+  flex: 1;
+}
+.gp-toggles-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gp-check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.gp-live-tester {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.gp-stick-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+.gp-stick-pad {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid #3c4763;
+  background: radial-gradient(circle, #181e2c 0%, #0d1018 100%);
+}
+.gp-stick-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 8px rgba(76, 141, 255, 0.7);
+}
+.gp-triggers-box {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gp-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.gp-bar-row progress {
+  flex: 1;
+  height: 8px;
+}
+.gp-bar-row .badge.active {
+  border-color: var(--accent);
+  background: rgba(76, 141, 255, 0.25);
+  color: #eef4ff;
+}
+
+.gp-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}

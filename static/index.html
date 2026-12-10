@@ -65,6 +65,7 @@
         <span id="driver-project-label" class="driver-project-label">-</span>
       </div>
       <div class="driver-actions">
+        <button id="btn-driver-gamepad" type="button" class="btn gp-entry-btn" title="手柄预设、灵敏度与震动设置">🎮 手柄</button>
         <button id="btn-driver-undo" class="btn" title="停表时撤回至上一次停表快照 (Z)" disabled>↶ 撤回 (Z)</button>
         <button id="btn-driver-redo" class="btn" title="停表时重做上一次撤回 (X)" disabled>↷ 重做 (X)</button>
         <button id="btn-driver-save-replay" class="btn btn-accent" title="保存本次试玩回放（replay.mp4 带步数水印 + trajectory-steps.jsonl + 元数据，独立存于 replays/）" disabled>💾 保存回放</button>
@@ -174,11 +175,11 @@
           <label class="small muted"><input id="chk-pixel-128" type="checkbox" /> 128px 选手视角</label>
         </div>
         <div class="cam-pair">
-          <figure>
+          <figure id="fig-cam-agentview">
             <img id="cam-agentview" alt="agentview" />
             <figcaption>agentview (外部相机)</figcaption>
           </figure>
-          <figure>
+          <figure id="fig-cam-wrist">
             <img id="cam-wrist" alt="wrist" />
             <figcaption>eye_in_hand (腕部相机)</figcaption>
           </figure>
@@ -232,6 +233,7 @@
           <div class="row" style="gap:8px;">
             <label class="small driver-teleop-check" title="勾选后进入试玩自动开启驾驶员禅模式"><input id="chk-driver-mode-teleop" type="checkbox" /> 驾驶员模式</label>
             <label class="small"><input id="chk-kbd-teleop" type="checkbox" checked /> 键盘控制</label>
+            <button id="btn-gamepad-settings" type="button" class="btn btn-xs gp-entry-btn" title="手柄预设、灵敏度与震动设置">🎮 手柄</button>
           </div>
         </div>
         <div id="teleop-locked-hint" class="muted small" style="margin-bottom:6px;">
@@ -254,6 +256,21 @@
             <span><kbd>Space</kbd> 夹爪</span>
             <span><kbd>C</kbd> 按住落稳</span>
             <span><kbd>Z</kbd>/<kbd>X</kbd> 撤回/重做</span>
+          </div>
+        </div>
+        <div class="driver-gamepad-strip" id="driver-gamepad-strip" aria-label="手柄驾驶状态">
+          <div class="gp-cockpit-pills">
+            <button type="button" id="gp-pill-preset" class="gp-pill gp-pill-btn" title="点击打开手柄设置">🎮 A · 全模拟背键</button>
+            <span id="gp-pill-frame" class="gp-pill frame-world">← 左屏外部</span>
+            <span id="gp-pill-speed" class="gp-pill">×1.00</span>
+            <span id="gp-pill-alert" class="gp-pill gp-pill-alert hidden"></span>
+          </div>
+          <div class="gp-cockpit-hint">
+            <span><kbd>A</kbd> 夹爪 · <kbd>B</kbd> 落稳 · <kbd>X/Y</kbd> 撤回重做 · <kbd>←→</kbd> 切屏 · <kbd>R3</kbd> 回正</span>
+          </div>
+          <div id="gp-reset-progress-wrap" class="gp-reset-progress hidden">
+            <span>↺ 继续按住 Menu 重开本局...</span>
+            <progress id="gp-reset-progress" max="100" value="0"></progress>
           </div>
         </div>
         <div class="teleop-grid" id="teleop-controls">
@@ -409,6 +426,107 @@
       <pre id="export-result" class="code-box hidden"></pre>
     </div>
   </div>
+
+  <!-- Gamepad Settings Dialog (Progressive Disclosure, native <dialog>) -->
+  <dialog id="gamepad-settings-dialog" class="gp-dialog" closedby="any" aria-labelledby="gamepad-settings-title">
+    <div class="gp-dialog-header">
+      <div class="row" style="gap:8px;">
+        <h2 id="gamepad-settings-title" class="gp-dialog-title">🎮 Xbox / XInput 手柄设置</h2>
+        <span id="gp-dlg-conn-badge" class="badge small">未连接</span>
+      </div>
+      <button type="button" id="btn-gp-dlg-close" class="btn btn-sm" aria-label="关闭手柄设置">关闭</button>
+    </div>
+
+    <div class="gp-dialog-body">
+      <div class="gp-conn-row">
+        <span id="gp-dlg-device-name" class="small muted">插入或蓝牙连接 Xbox / XInput 手柄后，轻按任意键唤醒</span>
+        <label class="toggle-chip">
+          <input id="gp-set-enabled" type="checkbox" checked /> 启用手柄遥操
+        </label>
+      </div>
+
+      <section class="gp-section">
+        <div class="gp-section-label">轴分配预设（背键映射 LB / RB 零冲突）</div>
+        <div id="gp-preset-cards" class="gp-preset-grid" role="radiogroup" aria-label="手柄键位预设"></div>
+      </section>
+
+      <section class="gp-section gp-quick-grid">
+        <label class="gp-field">
+          <span>触觉震动反馈（抓实 / 目标 / 切屏）</span>
+          <div class="row" style="gap:6px;">
+            <select id="gp-set-rumble">
+              <option value="off">关闭</option>
+              <option value="light">轻柔</option>
+              <option value="standard">标准（推荐）</option>
+              <option value="strong">强</option>
+            </select>
+            <button type="button" id="btn-gp-test-rumble" class="btn btn-sm">测试震动</button>
+          </div>
+        </label>
+        <label class="gp-field">
+          <span>默认基础速度（十字键 ↑↓ 可实时调）</span>
+          <select id="gp-set-base-speed">
+            <option value="0">×0.20 微操</option>
+            <option value="1">×0.40 精调</option>
+            <option value="2">×0.70 稳健</option>
+            <option value="3">×1.00 全速</option>
+          </select>
+        </label>
+      </section>
+
+      <details class="gp-disclosure">
+        <summary>查看当前预设键位速查</summary>
+        <div id="gp-keymap-preview" class="gp-keymap-table"></div>
+      </details>
+
+      <details class="gp-disclosure" id="gp-advanced-details">
+        <summary>手感微调与实时输入测试</summary>
+        <div class="gp-advanced-body">
+          <div class="gp-slider-row">
+            <label for="gp-set-deadzone">摇杆死区：<strong id="gp-deadzone-val">12%</strong></label>
+            <div class="row" style="gap:8px; flex:1;">
+              <input id="gp-set-deadzone" type="range" min="6" max="22" step="1" value="12" />
+              <button type="button" id="btn-gp-calibrate" class="btn btn-xs">校准零点</button>
+            </div>
+          </div>
+
+          <div class="gp-toggles-grid">
+            <label class="gp-check-item"><input id="gp-set-squircle" type="checkbox" checked /> 外圈斜向满速方化（不亏步数）</label>
+            <label class="gp-check-item"><input id="gp-set-invert-z" type="checkbox" /> 反转 Z 轴升降（LT 升 / RT 降）</label>
+            <label class="gp-check-item"><input id="gp-set-invert-pitch" type="checkbox" /> 反转 Pitch 俯仰上下方向</label>
+          </div>
+
+          <label class="gp-field" id="gp-lb-role-wrap">
+            <span>预设 A 左背键（LB）按住职责</span>
+            <select id="gp-set-lb-role">
+              <option value="precision">瞬态屏息降速 ×0.25（松手恢复）</option>
+              <option value="wrist_momentary">瞬态腕部随动参考系（类似按住 Alt）</option>
+            </select>
+          </label>
+
+          <div class="gp-live-tester" aria-label="实时摇杆与扳机测试">
+            <div class="gp-stick-box">
+              <div class="gp-stick-pad"><span id="gp-dot-ls" class="gp-stick-dot"></span></div>
+              <span class="small muted">LS</span>
+            </div>
+            <div class="gp-stick-box">
+              <div class="gp-stick-pad"><span id="gp-dot-rs" class="gp-stick-dot"></span></div>
+              <span class="small muted">RS</span>
+            </div>
+            <div class="gp-triggers-box">
+              <div class="gp-bar-row"><span class="mono small">LT</span><progress id="gp-bar-lt" max="100" value="0"></progress><span id="gp-ind-lb" class="badge small">LB</span></div>
+              <div class="gp-bar-row"><span class="mono small">RT</span><progress id="gp-bar-rt" max="100" value="0"></progress><span id="gp-ind-rb" class="badge small">RB</span></div>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <form method="dialog" class="gp-dialog-footer">
+      <button type="button" id="btn-gp-reset-defaults" class="btn btn-sm">恢复默认</button>
+      <button type="submit" value="done" class="btn btn-accent" autofocus>完成</button>
+    </form>
+  </dialog>
 
   <div id="loading-overlay" class="loading-overlay hidden">
     <div class="spinner"></div>

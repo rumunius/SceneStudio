@@ -299,6 +299,116 @@ def _quat_mul_xyzw(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
     )
 
 
+def _quat_xyzw_to_rotmat(q: np.ndarray) -> np.ndarray:
+    x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    if n < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _transform_teleop_motion(
+    pos_cmd: np.ndarray,
+    rot_cmd: np.ndarray,
+    cur_quat_xyzw: np.ndarray,
+    control_frame: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map canonical teleop inputs into world-frame velocity vectors using ONLY public eef_quat."""
+    if control_frame not in ("wrist_horiz", "wrist_3d", "wrist_cockpit"):
+        return pos_cmd, rot_cmd
+
+    rmat = _quat_xyzw_to_rotmat(cur_quat_xyzw)
+    # In LIBERO Panda, EEF local axes align with robot0_eye_in_hand screen:
+    # local +X = screen up, local +Y = screen right, local +Z = look forward (into screen / down at default pose).
+    e_up = rmat[:, 0]
+    e_right = rmat[:, 1]
+    e_fwd = rmat[:, 2]
+
+    px, py, pz = float(pos_cmd[0]), float(pos_cmd[1]), float(pos_cmd[2])
+    rx, ry, rz = float(rot_cmd[0]), float(rot_cmd[1]), float(rot_cmd[2])
+
+    if control_frame == "wrist_cockpit":
+        # Outer Wilds 6-DOF spaceship cockpit (eye_in_hand = windshield):
+        # LS Up (-px) -> +e_fwd (fly into crosshair), LS Right (+py) -> +e_right (strafe), RT/LT (+pz) -> +e_up (up/down thrust)
+        # RS Up (-ry) -> +e_right (pitch up), RS Left (+rz) -> +e_up (yaw left), LB+RS Right (+rx) -> +e_fwd (roll CW)
+        pos_world = (-px) * e_fwd + py * e_right + pz * e_up
+        rot_world = rx * e_fwd + (-ry) * e_right + rz * e_up
+        return pos_world, rot_world
+
+    if control_frame == "wrist_3d":
+        pos_world = (-px) * e_up + py * e_right + (-pz) * e_fwd
+        rot_world = (-rx) * e_up + (-ry) * e_right + (-rz) * e_fwd
+        return pos_world, rot_world
+
+    # wrist_horiz: continuous Swing-Twist de-tilt (remove shortest-arc tilt to -Z world so Pitch+Roll never jumps)
+    world_z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    des_fwd = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    dot = float(np.clip(np.dot(e_fwd, des_fwd), -1.0, 1.0))
+    if dot > 1.0 - 1e-8:
+        q_level = cur_quat_xyzw
+    elif dot < -1.0 + 1e-8:
+        # 180 deg upside-down fallback: flip around a horizontal axis derived from e_up
+        flip_axis = np.array([e_up[0], e_up[1], 0.0], dtype=np.float64)
+        fn = float(np.linalg.norm(flip_axis))
+        flip_axis = flip_axis / fn if fn > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        q_level = _quat_mul_xyzw(_axis_angle_to_quat_xyzw(flip_axis * math.pi), cur_quat_xyzw)
+    else:
+        axis = np.cross(e_fwd, des_fwd)
+        axis_norm = float(np.linalg.norm(axis))
+        if axis_norm > 1e-8:
+            ang = math.acos(dot)
+            q_unswing = _axis_angle_to_quat_xyzw((axis / axis_norm) * ang)
+            q_level = _quat_mul_xyzw(q_unswing, cur_quat_xyzw)
+        else:
+            q_level = cur_quat_xyzw
+
+    rmat_level = _quat_xyzw_to_rotmat(q_level)
+    h_up = np.array([rmat_level[0, 0], rmat_level[1, 0], 0.0], dtype=np.float64)
+    hu_norm = float(np.linalg.norm(h_up))
+    if hu_norm > 1e-6:
+        h_up = h_up / hu_norm
+        h_right = np.cross(h_up, world_z)
+    else:
+        h_up = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        h_right = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+
+    pos_world = (-px) * h_up + py * h_right + pz * world_z
+    rot_world = (-rx) * h_up + (-ry) * h_right + rz * world_z
+    return pos_world, rot_world
+
+
+def _compute_level_axis_angle(cur_quat_xyzw: np.ndarray, max_step_rad: float) -> tuple[np.ndarray, bool]:
+    """Compute shortest-arc rotation aligning gripper pointing axis (+Z local) straight down (-Z world), preserving Yaw."""
+    rmat = _quat_xyzw_to_rotmat(cur_quat_xyzw)
+    cur_fwd = rmat[:, 2]
+    des_fwd = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    dot = float(np.clip(np.dot(cur_fwd, des_fwd), -1.0, 1.0))
+    ang = math.acos(dot)
+    if ang < 0.015:
+        return np.zeros(3, dtype=np.float64), True
+    axis = np.cross(cur_fwd, des_fwd)
+    axis_norm = float(np.linalg.norm(axis))
+    if axis_norm < 1e-6:
+        axis = rmat[:, 1]
+        axis_norm = float(np.linalg.norm(axis))
+        if axis_norm < 1e-6:
+            axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        else:
+            axis = axis / axis_norm
+    else:
+        axis = axis / axis_norm
+    step_ang = min(ang, max_step_rad)
+    return axis * step_ang, False
+
+
 def _texture_mean_rgb(model, mat_id: int):
     try:
         tex_id = int(model.mat_texid[mat_id])
@@ -433,6 +543,9 @@ class StudioEngine:
             "pos": [0.0, 0.0, 0.0],
             "rot": [0.0, 0.0, 0.0],
             "shift": False,
+            "speed_scale": 1.0,
+            "control_frame": "world",
+            "level_eef": False,
             "gripper": -1.0,
             "wait": False,
             "cam_size": 256,
@@ -510,6 +623,14 @@ class StudioEngine:
         while len(rot) < 3:
             rot.append(0.0)
         new_gripper = 1.0 if float(data.get("gripper", -1.0)) > 0.0 else -1.0
+        shift_flag = bool(data.get("shift", False))
+        if "speed_scale" in data and data["speed_scale"] is not None:
+            speed_scale = float(max(0.05, min(1.0, float(data["speed_scale"]))))
+        else:
+            speed_scale = TELEOP_SHIFT_SCALE if shift_flag else 1.0
+        raw_frame = str(data.get("control_frame", "world"))
+        control_frame = raw_frame if raw_frame in ("world", "wrist_horiz", "wrist_3d", "wrist_cockpit") else "world"
+        level_eef = bool(data.get("level_eef", False))
         req_epoch = data.get("epoch")
         now = time.monotonic()
         with self._teleop_lock:
@@ -518,7 +639,10 @@ class StudioEngine:
             prev_gripper = self.teleop_input["gripper"]
             self.teleop_input["pos"] = pos
             self.teleop_input["rot"] = rot
-            self.teleop_input["shift"] = bool(data.get("shift", False))
+            self.teleop_input["shift"] = shift_flag
+            self.teleop_input["speed_scale"] = speed_scale
+            self.teleop_input["control_frame"] = control_frame
+            self.teleop_input["level_eef"] = level_eef
             self.teleop_input["gripper"] = new_gripper
             self.teleop_input["wait"] = bool(data.get("wait", False))
             if "cam_size" in data:
@@ -536,6 +660,9 @@ class StudioEngine:
             self.teleop_input["pos"] = [0.0, 0.0, 0.0]
             self.teleop_input["rot"] = [0.0, 0.0, 0.0]
             self.teleop_input["shift"] = False
+            self.teleop_input["speed_scale"] = 1.0
+            self.teleop_input["control_frame"] = "world"
+            self.teleop_input["level_eef"] = False
             self.teleop_input["gripper"] = -1.0
             self.teleop_input["wait"] = False
             self.teleop_input["updated_at"] = 0.0
@@ -556,6 +683,7 @@ class StudioEngine:
             inp["pos"] = [0.0, 0.0, 0.0]
             inp["rot"] = [0.0, 0.0, 0.0]
             inp["wait"] = False
+            inp["level_eef"] = False
         return inp, grip_rem
 
     def _consume_gripper_step(self) -> int:
@@ -587,7 +715,11 @@ class StudioEngine:
 
             if self.play_mode and self.env is not None:
                 inp, grip_rem = self._snapshot_teleop_input()
-                has_motion = any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"])
+                has_motion = (
+                    any(abs(v) > 1e-6 for v in inp["pos"])
+                    or any(abs(v) > 1e-6 for v in inp["rot"])
+                    or bool(inp.get("level_eef", False))
+                )
                 has_wait = bool(inp["wait"])
                 active = has_motion or has_wait or grip_rem > 0 or self.teleop_settle_remaining > 0
 
@@ -885,7 +1017,9 @@ class StudioEngine:
             return
         loop_t0 = time.perf_counter()
         inp, grip_rem = self._snapshot_teleop_input()
-        has_motion = any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"])
+        has_axis_motion = any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"])
+        want_level = bool(inp.get("level_eef", False))
+        has_motion = has_axis_motion or want_level
         has_wait = bool(inp["wait"])
 
         # Auto-settle tail early exit: if no input and scene is already calm, stop without burning extra steps
@@ -904,17 +1038,34 @@ class StudioEngine:
             self.teleop_target_pos = cur_pos.copy()
             self.teleop_target_quat = cur_quat.copy()
 
+        level_done = False
+        gripper_finished = False
+
         # Closed-loop persistent virtual setpoint using ONLY public eef_pos & eef_quat
         if has_motion:
-            scale = TELEOP_SHIFT_SCALE if inp["shift"] else 1.0
-            self.teleop_target_pos = self.teleop_target_pos + np.asarray(inp["pos"], dtype=np.float64) * (TELEOP_V_MAX * scale * TELEOP_DT)
-            dq = _axis_angle_to_quat_xyzw(np.asarray(inp["rot"], dtype=np.float64) * (TELEOP_W_MAX * scale * TELEOP_DT))
+            scale = float(inp.get("speed_scale", TELEOP_SHIFT_SCALE if inp["shift"] else 1.0))
+            scale = max(0.05, min(1.0, scale))
+            pos_raw = np.asarray(inp["pos"], dtype=np.float64)
+            rot_raw = np.asarray(inp["rot"], dtype=np.float64)
+            control_frame = str(inp.get("control_frame", "world"))
+            pos_world, rot_world = _transform_teleop_motion(pos_raw, rot_raw, cur_quat, control_frame)
+
+            if want_level and not any(abs(v) > 1e-6 for v in inp["rot"]):
+                level_aa, level_done = _compute_level_axis_angle(
+                    self.teleop_target_quat, TELEOP_W_MAX * max(0.35, scale) * TELEOP_DT
+                )
+                dq = _axis_angle_to_quat_xyzw(level_aa)
+            else:
+                dq = _axis_angle_to_quat_xyzw(rot_world * (TELEOP_W_MAX * scale * TELEOP_DT))
+
+            self.teleop_target_pos = self.teleop_target_pos + pos_world * (TELEOP_V_MAX * scale * TELEOP_DT)
             self.teleop_target_quat = _quat_mul_xyzw(dq, self.teleop_target_quat)
             self.teleop_target_quat /= max(float(np.linalg.norm(self.teleop_target_quat)), 1e-8)
 
-            # Anti-windup clamp against contact/workspace limits (scaled with Shift for instant deceleration)
-            max_lead_pos = TELEOP_MAX_LEAD_POS * scale
-            max_lead_rot = TELEOP_MAX_LEAD_ROT * scale
+            # Anti-windup clamp against contact/workspace limits (tightens dynamically with speed_scale)
+            lead_scale = max(0.18, scale)
+            max_lead_pos = TELEOP_MAX_LEAD_POS * lead_scale
+            max_lead_rot = TELEOP_MAX_LEAD_ROT * lead_scale
             diff = self.teleop_target_pos - cur_pos
             d_norm = float(np.linalg.norm(diff))
             if d_norm > max_lead_pos:
@@ -938,6 +1089,7 @@ class StudioEngine:
             if grip_rem > 0:
                 rem_after = self._consume_gripper_step()
                 if rem_after == 0:
+                    gripper_finished = True
                     self.teleop_settle_remaining = TELEOP_SETTLE_MAX_STEPS
                 teleop_state = "gripper"
             elif has_wait:
@@ -1003,6 +1155,8 @@ class StudioEngine:
         want_cam = driver_mode or (self.teleop_cam_tick % TELEOP_CAM_STRIDE_3D == 0)
         cameras = self._render_cameras(size=cam_size, shadows=False) if want_cam else None
 
+        gq_after = obs["robot0_gripper_qpos"]
+        gripper_width_m = float(abs(gq_after[0]) + abs(gq_after[1]))
         frame = {
             "type": "tick",
             "play_mode": True,
@@ -1012,7 +1166,13 @@ class StudioEngine:
             "bodies": self._build_body_poses(),
             "robot": {
                 "eef_pos": [round(float(v), 4) for v in obs["robot0_eef_pos"]],
-                "gripper_qpos": [round(float(v), 4) for v in obs["robot0_gripper_qpos"]],
+                "gripper_qpos": [round(float(v), 4) for v in gq_after],
+            },
+            "haptics": {
+                "gripper_finished": bool(gripper_finished),
+                "gripper_cmd": float(inp["gripper"]),
+                "gripper_width_m": round(gripper_width_m, 4),
+                "level_done": bool(level_done),
             },
             "goal_status": goal_status,
             "play_stats": self._play_stats_summary(),
@@ -2044,6 +2204,7 @@ class StudioEngine:
             self.teleop_input["pos"] = [0.0, 0.0, 0.0]
             self.teleop_input["rot"] = [0.0, 0.0, 0.0]
             self.teleop_input["wait"] = False
+            self.teleop_input["level_eef"] = False
             self.teleop_input["gripper"] = float(cp["gripper"])
             self.teleop_gripper_remaining = 0
         self.teleop_settle_remaining = 0
@@ -2064,7 +2225,7 @@ class StudioEngine:
         if self.env is None or not self.play_mode or not self.play_undo_stack:
             return {"noop": True, "reason": "not_in_play_mode", "play_history": self._play_history_summary()}
         inp, _ = self._snapshot_teleop_input()
-        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"]:
+        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"] or inp.get("level_eef"):
             return {"noop": True, "reason": "moving", "play_history": self._play_history_summary()}
 
         if self.step_count > self.play_undo_stack[-1]["step_count"]:
@@ -2093,7 +2254,7 @@ class StudioEngine:
         if self.env is None or not self.play_mode:
             return {"noop": True, "reason": "not_in_play_mode", "play_history": self._play_history_summary()}
         inp, _ = self._snapshot_teleop_input()
-        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"]:
+        if any(abs(v) > 1e-6 for v in inp["pos"]) or any(abs(v) > 1e-6 for v in inp["rot"]) or inp["wait"] or inp.get("level_eef"):
             return {"noop": True, "reason": "moving", "play_history": self._play_history_summary()}
         if not self.play_redo_stack:
             return {"noop": True, "reason": "empty", "play_history": self._play_history_summary()}
@@ -2123,6 +2284,7 @@ class StudioEngine:
             self.teleop_input["pos"] = [0.0, 0.0, 0.0]
             self.teleop_input["rot"] = [0.0, 0.0, 0.0]
             self.teleop_input["wait"] = False
+            self.teleop_input["level_eef"] = False
             self.teleop_gripper_remaining = 0
         self.teleop_settle_remaining = 0
         self.teleop_is_running = False
@@ -2496,6 +2658,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return self._send_file(STATIC_DIR / "style.css", "text/css; charset=utf-8")
             if path == "/app.js":
                 return self._send_file(STATIC_DIR / "app.js", "application/javascript; charset=utf-8")
+            if path == "/gamepad.js":
+                return self._send_file(STATIC_DIR / "gamepad.js", "application/javascript; charset=utf-8")
             if path == "/api/catalog":
                 data = get_catalog()
                 data["public_scenes"] = ENGINE._load_public_scenes_list()
