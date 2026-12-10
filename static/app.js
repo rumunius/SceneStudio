@@ -26,6 +26,8 @@ const state = {
   assetCategory: 'all',
   busy: false,
   stepping: false,
+  teleopState: 'paused',
+  lastPlayRun: null,
 };
 
 // --- Three.js Setup ---
@@ -36,8 +38,7 @@ const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(viewportEl.clientWidth, viewportEl.clientHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.enabled = false;
 viewportEl.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -128,22 +129,13 @@ transform.addEventListener('objectChange', () => {
 });
 
 // Lighting
-scene.add(new THREE.AmbientLight(0xffffff, 0.55));
-const dirLight = new THREE.DirectionalLight(0xffffff, 1.05);
+scene.add(new THREE.AmbientLight(0xffffff, 0.58));
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.02);
 dirLight.position.set(1.2, -1.0, 2.8);
-dirLight.castShadow = true;
-dirLight.shadow.mapSize.set(2048, 2048);
-dirLight.shadow.camera.near = 0.3;
-dirLight.shadow.camera.far = 7.0;
-dirLight.shadow.camera.left = -1.4;
-dirLight.shadow.camera.right = 1.4;
-dirLight.shadow.camera.top = 1.4;
-dirLight.shadow.camera.bottom = -1.4;
-dirLight.shadow.bias = -0.0005;
-dirLight.shadow.normalBias = 0.015;
+dirLight.castShadow = false;
 scene.add(dirLight);
 scene.add(dirLight.target);
-const fillLight = new THREE.DirectionalLight(0x99bbff, 0.32);
+const fillLight = new THREE.DirectionalLight(0x99bbff, 0.34);
 fillLight.position.set(-2.0, 2.0, 1.5);
 scene.add(fillLight);
 
@@ -156,6 +148,7 @@ const worldRoot = new THREE.Group();
 scene.add(worldRoot);
 
 const bodyGroups = new Map();       // body_id(str) -> THREE.Group
+const bodyInterp = new Map();       // body_id(str) -> { fromPos, toPos, fromQuat, toQuat, startMs, durationMs }
 const itemAnchors = new Map();      // item.name -> THREE.Object3D (gizmo target)
 const pickableMeshes = [];          // meshes with userData.itemName
 const labelElements = new Map();    // item.name -> HTMLElement
@@ -368,8 +361,6 @@ function buildGeometryFromMuJoCo(data) {
     mesh.position.set(g.pos[0], g.pos[1], g.pos[2]);
     // MuJoCo quat is [w, x, y, z]
     mesh.quaternion.set(g.quat[1], g.quat[2], g.quat[3], g.quat[0]);
-    mesh.castShadow = g.type !== 0 && a > 0.5;
-    mesh.receiveShadow = true;
 
     const isRobot = g.body_name.startsWith('robot0_') || g.body_name.startsWith('gripper0_');
     mesh.userData.isRobot = isRobot;
@@ -407,16 +398,12 @@ function buildGeometryFromMuJoCo(data) {
     labelElements.set(it.name, lbl);
   }
 
-  // Position grid, shadow light target & orbit target at arena table surface
+  // Position grid, light target & orbit target at arena table surface
   const zTable = data.arena?.table_offset?.[2] ?? 0.9;
   gridHelper.position.set(0, 0, zTable - 0.002);
   dirLight.position.set(1.2, -1.0, zTable + 1.9);
   dirLight.target.position.set(0, 0, zTable);
   dirLight.target.updateMatrixWorld();
-  const shadowsOn = document.getElementById('chk-shadows').checked;
-  dirLight.castShadow = shadowsOn;
-  renderer.shadowMap.enabled = shadowsOn;
-  renderer.shadowMap.needsUpdate = true;
   orbit.target.set(0, 0, zTable + 0.08);
   camera.position.set(1.05, -0.75, zTable + 0.72);
   orbit.update();
@@ -509,17 +496,68 @@ function renderDriverHeader() {
   const total = goalStatus.goals.length;
   const doneCount = goalStatus.goals.filter((g) => g.satisfied).length;
   const pills = [];
+  const allAt = goalStatus.all_attainment_step ? ` @${goalStatus.all_attainment_step}` : '';
   pills.push(
     `<span class="driver-goal-pill summary ${goalStatus.success ? 'ok' : ''}">` +
-    `${goalStatus.success ? `✅ 任务全部达成 (${doneCount}/${total})` : `⏳ 目标进度 ${doneCount}/${total}`}</span>`
+    `${goalStatus.success ? `✅ 任务全部达成 (${doneCount}/${total}${allAt})` : `⏳ 目标进度 ${doneCount}/${total}`}</span>`
   );
   for (const g of goalStatus.goals) {
+    const atTxt = g.attainment_step ? ` · @${g.attainment_step}` : '';
     pills.push(
       `<span class="driver-goal-pill notranslate ${g.satisfied ? 'ok' : ''}" translate="no">` +
-      `${g.satisfied ? '✅' : '⬜'} ${g.predicate}(${g.args.join(', ')})</span>`
+      `${g.satisfied ? '✅' : '⬜'} ${g.predicate}(${g.args.join(', ')})${atTxt}</span>`
     );
   }
   goalsEl.innerHTML = pills.join('');
+}
+
+function getCurrentProjectKey() {
+  if (!state.activeProject) return 'none';
+  return `${state.activeProject.kind}:${state.activeProject.id}`;
+}
+
+function recordMeasuredPlayRun(playStats) {
+  if (!playStats || !(playStats.total_steps > 0)) return;
+  state.lastPlayRun = {
+    projectKey: getCurrentProjectKey(),
+    totalSteps: Number(playStats.total_steps),
+    allGoalsSatisfied: Boolean(playStats.all_goals_satisfied),
+    allAttainmentStep: playStats.all_goals_attainment_step ?? null,
+    perTargetSteps: Array.isArray(playStats.per_target_attainment_steps) ? [...playStats.per_target_attainment_steps] : [],
+    recommendedRefSteps: Array.isArray(playStats.recommended_reference_steps) ? [...playStats.recommended_reference_steps] : [],
+  };
+}
+
+function updateSaveReplayButtons(stepCount) {
+  const canSave = Boolean(state.playMode && (stepCount || 0) > 0 && !state.busy);
+  for (const id of ['btn-play-save-replay', 'btn-driver-save-replay']) {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = !canSave;
+  }
+}
+
+function updateTeleopStatePill(tState) {
+  state.teleopState = tState || 'paused';
+  const el = document.getElementById('teleop-state-pill');
+  if (!el) return;
+  if (!state.playMode) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.classList.remove('hidden', 'live', 'settling', 'paused');
+  if (tState === 'moving') {
+    el.classList.add('live');
+    el.textContent = '● 20Hz 实时';
+  } else if (tState === 'gripper') {
+    el.classList.add('live');
+    el.textContent = '🤏 夹爪动作';
+  } else if (tState === 'settling' || tState === 'wait') {
+    el.classList.add('settling');
+    el.textContent = tState === 'wait' ? '⏳ 手动推进' : '⏳ 物理落稳';
+  } else {
+    el.classList.add('paused');
+    el.textContent = '⏸ 停表思考';
+  }
 }
 
 function setDriverModeActive(active, { refreshCameras = false } = {}) {
@@ -544,6 +582,7 @@ function setDriverModeActive(active, { refreshCameras = false } = {}) {
       document.activeElement.blur();
     }
     if (refreshCameras) refreshCamerasNow(128);
+    if (state.playMode) sendTeleopInput(true);
   } else if (!next && state.driverModeActive) {
     state.driverModeActive = false;
     document.body.classList.remove('driver-mode', 'driver-success', 'shift-precision', 'alt-uninvert');
@@ -556,15 +595,18 @@ function setDriverModeActive(active, { refreshCameras = false } = {}) {
     updateCameraCaptions(false);
     requestAnimationFrame(resizeViewport);
     if (refreshCameras) refreshCamerasNow(state.preDriverPixel128 ? 128 : 256);
+    if (state.playMode) sendTeleopInput(true);
   } else if (next) {
     renderDriverHeader();
   }
 }
 
 function syncPlayModeUI(isPlay) {
+  const wasPlay = state.playMode;
   state.playMode = !!isPlay;
   document.body.classList.toggle('play-mode', state.playMode);
   document.getElementById('btn-play-start').classList.toggle('hidden', state.playMode);
+  document.getElementById('btn-play-save-replay')?.classList.toggle('hidden', !state.playMode);
   document.getElementById('btn-play-reset').classList.toggle('hidden', !state.playMode);
   document.getElementById('btn-play-stop').classList.toggle('hidden', !state.playMode);
   document.getElementById('teleop-locked-hint').classList.toggle('hidden', state.playMode);
@@ -581,7 +623,7 @@ function syncPlayModeUI(isPlay) {
   const hud = document.getElementById('hud-hint');
   if (hud) {
     hud.textContent = state.playMode
-      ? '▶ 试玩模式：WASD 水平 · R/F 升降 · Q/E Yaw · ↑↓ Pitch · ←→ Roll · Space 夹爪 · 按住 Shift 屏息微调 (×0.25) · 按住 Alt 反转 WASD'
+      ? '▶ 20Hz 实时遥操：按住 WASD(支持斜向) · R/F 升降 · Q/E Yaw · ↑↓←→ 姿态 · Space 夹爪 · P 落稳 · Shift 屏息降速 ×0.25 · 松手停表不计步'
       : '✎ 编辑模式 (Edit Mode)：左键旋转 · 右键平移 · 滚轮缩放 · 点击物品拖放 XYZ 手柄 · W 移动 / E 旋转 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存';
   }
   if (state.playMode) {
@@ -589,11 +631,22 @@ function syncPlayModeUI(isPlay) {
     if (state.driverModePref) {
       setDriverModeActive(true);
     }
+    if (!wasPlay) {
+      connectTeleopStream();
+      updateTeleopStatePill('paused');
+    }
   } else {
+    if (wasPlay) {
+      clearTeleopInput({ sendZero: false });
+      disconnectTeleopStream();
+      bodyInterp.clear();
+    }
+    updateTeleopStatePill('paused');
     updatePrecisionBadge(false);
     updateAltUninvertBadge(false);
     setDriverModeActive(false);
   }
+  updateSaveReplayButtons(state.sceneData?.step_count ?? 0);
 }
 
 function applyStateUpdate(data) {
@@ -603,7 +656,8 @@ function applyStateUpdate(data) {
     state.spec = structuredClone(data.spec);
   }
 
-  // Update body transforms
+  // Update body transforms immediately (clear interpolation buffer on full state sync)
+  bodyInterp.clear();
   for (const [bid, pose] of Object.entries(data.bodies || {})) {
     const grp = bodyGroups.get(bid);
     if (!grp) continue;
@@ -651,6 +705,10 @@ function applyStateUpdate(data) {
   }
   document.getElementById('step-count-text').textContent = `Steps: ${data.step_count ?? 0}`;
   document.getElementById('exp-states-count').textContent = `已保存: ${data.saved_states_count ?? 1} 组`;
+  if (state.playMode && data.play_stats) {
+    recordMeasuredPlayRun(data.play_stats);
+  }
+  updateSaveReplayButtons(data.step_count ?? 0);
 
   renderGoalHud(data.goal_status);
   if (state.driverModeActive) {
@@ -676,9 +734,10 @@ function renderGoalHud(goalStatus) {
   }
   const pills = [];
   if (state.playMode) {
+    const atTxt = goalStatus.all_attainment_step ? ` · @${goalStatus.all_attainment_step}步` : '';
     pills.push(
       `<div class="goal-pill ${goalStatus.success ? 'ok' : ''}">` +
-      `${goalStatus.success ? '✅ 任务已达成 (check_success=True)' : '⏳ 任务进行中'}</div>`
+      `${goalStatus.success ? `✅ 任务已达成${atTxt}` : '⏳ 任务进行中'}</div>`
     );
   } else {
     const anySatisfied = goalStatus.goals.some((g) => g.satisfied);
@@ -694,9 +753,10 @@ function renderGoalHud(goalStatus) {
     pills.push(`<div class="goal-pill ${cls}">${text}</div>`);
   }
   for (const g of goalStatus.goals || []) {
+    const gAt = g.attainment_step ? ` @${g.attainment_step}` : '';
     pills.push(
       `<div class="goal-pill ${g.satisfied ? 'ok' : ''}">` +
-      `${g.satisfied ? '✅' : '⬜'} ${g.predicate}(${g.args.join(', ')})</div>`
+      `${g.satisfied ? '✅' : '⬜'} ${g.predicate}(${g.args.join(', ')})${gAt}</div>`
     );
   }
   hud.innerHTML = pills.join('');
@@ -1497,7 +1557,7 @@ async function commitSelectedTransform() {
     const res = await api('/api/set_item_pose', {
       name: state.selectedName,
       x, y, z, yaw, quat,
-      shadows: document.getElementById('chk-shadows').checked,
+      shadows: false,
     });
     applyStateUpdate(res);
     scheduleAutoSave();
@@ -1539,26 +1599,236 @@ async function addAssetToScene(asset) {
   showToast(`已添加 ${asset.label} (${name})`);
 }
 
-async function stepRobot(dx, dy, dz, rx, ry, rz, repeat = 4) {
-  if (!state.playMode) {
-    showToast('请先点击顶部「▶ 试玩 (Play)」再操作机械臂');
+// --- Continuous 20Hz Real-Time Teleop (SSE Stream + Input-Gated Control) ---
+const TELEOP_KEY_MAP = {
+  w: { axis: 0, sign: -1, wasd: true },
+  s: { axis: 0, sign: 1, wasd: true },
+  a: { axis: 1, sign: -1, wasd: true },
+  d: { axis: 1, sign: 1, wasd: true },
+  r: { axis: 2, sign: 1, wasd: false },
+  f: { axis: 2, sign: -1, wasd: false },
+  arrowleft: { axis: 3, sign: 1, wasd: false },
+  arrowright: { axis: 3, sign: -1, wasd: false },
+  arrowup: { axis: 4, sign: 1, wasd: false },
+  arrowdown: { axis: 4, sign: -1, wasd: false },
+  q: { axis: 5, sign: 1, wasd: false },
+  e: { axis: 5, sign: -1, wasd: false },
+};
+
+const teleopCtrl = {
+  keys: new Set(),
+  pointerAct: null,   // [dx, dy, dz, rx, ry, rz] while holding an on-screen button
+  pointerWasd: false,
+  pointerWait: false,
+  shift: false,
+  alt: false,
+  lastSig: '',
+  heartbeatTimer: null,
+  sse: null,
+};
+
+function computeTeleopPayload() {
+  const vec = [0, 0, 0, 0, 0, 0];
+  const wasdSign = teleopCtrl.alt ? -1 : 1;
+
+  for (const k of teleopCtrl.keys) {
+    const m = TELEOP_KEY_MAP[k];
+    if (!m) continue;
+    vec[m.axis] += m.sign * (m.wasd ? wasdSign : 1);
+  }
+  if (teleopCtrl.pointerAct) {
+    const pSign = teleopCtrl.pointerWasd && teleopCtrl.alt ? -1 : 1;
+    for (let i = 0; i < 6; i++) {
+      vec[i] += teleopCtrl.pointerAct[i] * pSign;
+    }
+  }
+  // LIBERO box-bounded per-axis clamp [-1, 1] (no diagonal L2 normalization)
+  for (let i = 0; i < 6; i++) {
+    vec[i] = Math.max(-1, Math.min(1, vec[i]));
+  }
+  const wait = teleopCtrl.keys.has('p') || teleopCtrl.pointerWait;
+  return {
+    pos: vec.slice(0, 3),
+    rot: vec.slice(3, 6),
+    shift: Boolean(teleopCtrl.shift),
+    gripper: state.gripperClosed ? 1.0 : -1.0,
+    wait,
+    cam_size: getDesiredCamSize(),
+    driver_mode: Boolean(state.driverModeActive),
+  };
+}
+
+function sendTeleopInput(force = false) {
+  if (!state.playMode || state.busy || !state.sceneData) return;
+  const payload = computeTeleopPayload();
+  const sig = JSON.stringify(payload);
+  const hasContinuous = payload.wait || payload.pos.some((v) => v !== 0) || payload.rot.some((v) => v !== 0);
+
+  if (force || sig !== teleopCtrl.lastSig) {
+    teleopCtrl.lastSig = sig;
+    fetch('/api/teleop/input', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: sig,
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  if (hasContinuous && !teleopCtrl.heartbeatTimer) {
+    teleopCtrl.heartbeatTimer = setInterval(() => {
+      if (!state.playMode || state.busy) {
+        clearTeleopInput({ sendZero: false });
+        return;
+      }
+      const p = computeTeleopPayload();
+      const active = p.wait || p.pos.some((v) => v !== 0) || p.rot.some((v) => v !== 0);
+      if (!active) {
+        clearInterval(teleopCtrl.heartbeatTimer);
+        teleopCtrl.heartbeatTimer = null;
+        return;
+      }
+      fetch('/api/teleop/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(p),
+      }).catch(() => {});
+    }, 150);
+  } else if (!hasContinuous && teleopCtrl.heartbeatTimer) {
+    clearInterval(teleopCtrl.heartbeatTimer);
+    teleopCtrl.heartbeatTimer = null;
+  }
+}
+
+function clearTeleopInput({ sendZero = true } = {}) {
+  teleopCtrl.keys.clear();
+  teleopCtrl.pointerAct = null;
+  teleopCtrl.pointerWasd = false;
+  teleopCtrl.pointerWait = false;
+  teleopCtrl.shift = false;
+  teleopCtrl.alt = false;
+  teleopCtrl.lastSig = '';
+  if (teleopCtrl.heartbeatTimer) {
+    clearInterval(teleopCtrl.heartbeatTimer);
+    teleopCtrl.heartbeatTimer = null;
+  }
+  document.querySelectorAll('#teleop-controls .btn.holding').forEach((b) => b.classList.remove('holding'));
+  if (sendZero && state.playMode && state.sceneData) {
+    sendTeleopInput(true);
+  }
+}
+
+function applyTeleopFrame(frame) {
+  if (!state.playMode || !state.sceneData) return;
+
+  // Queue smooth 60 FPS interpolation targets for 3D bodies
+  const now = performance.now();
+  for (const [bid, pose] of Object.entries(frame.bodies || {})) {
+    const grp = bodyGroups.get(bid);
+    if (!grp) continue;
+    let tr = bodyInterp.get(bid);
+    if (!tr) {
+      tr = {
+        fromPos: grp.position.clone(),
+        toPos: new THREE.Vector3(pose[0], pose[1], pose[2]),
+        fromQuat: grp.quaternion.clone(),
+        toQuat: new THREE.Quaternion(pose[4], pose[5], pose[6], pose[3]),
+        startMs: now,
+        durationMs: 55,
+      };
+      bodyInterp.set(bid, tr);
+    } else {
+      tr.fromPos.copy(grp.position);
+      tr.toPos.set(pose[0], pose[1], pose[2]);
+      tr.fromQuat.copy(grp.quaternion);
+      tr.toQuat.set(pose[4], pose[5], pose[6], pose[3]);
+      tr.startMs = now;
+      tr.durationMs = 55;
+    }
+  }
+
+  // Update cameras when attached
+  if (frame.cameras?.agentview) {
+    document.getElementById('cam-agentview').src = `data:image/jpeg;base64,${frame.cameras.agentview}`;
+  }
+  if (frame.cameras?.robot0_eye_in_hand) {
+    document.getElementById('cam-wrist').src = `data:image/jpeg;base64,${frame.cameras.robot0_eye_in_hand}`;
+  }
+
+  state.sceneData.step_count = frame.step_count ?? state.sceneData.step_count;
+  if (frame.robot) state.sceneData.robot = frame.robot;
+  if (frame.goal_status) state.sceneData.goal_status = frame.goal_status;
+  if (frame.play_stats) {
+    state.sceneData.play_stats = frame.play_stats;
+    recordMeasuredPlayRun(frame.play_stats);
+  }
+
+  if (frame.robot?.eef_pos) {
+    const gq = frame.robot.gripper_qpos || [0.04, -0.04];
+    const widthCm = ((Math.abs(gq[0]) + Math.abs(gq[1])) * 100).toFixed(1);
+    document.getElementById('robot-eef-text').textContent =
+      `EEF: [${frame.robot.eef_pos.map((v) => v.toFixed(2)).join(', ')}] · 夹爪 ${widthCm}cm`;
+  }
+  document.getElementById('step-count-text').textContent = `Steps: ${frame.step_count ?? 0}`;
+  updateTeleopStatePill(frame.teleop_state || 'paused');
+  updateSaveReplayButtons(frame.step_count ?? 0);
+
+  if (frame.goal_status) {
+    renderGoalHud(frame.goal_status);
+    if (state.driverModeActive) {
+      renderDriverHeader();
+    }
+  }
+}
+
+function connectTeleopStream() {
+  disconnectTeleopStream();
+  const es = new EventSource('/api/teleop/stream');
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'tick') {
+        applyTeleopFrame(msg);
+      }
+    } catch {}
+  };
+  teleopCtrl.sse = es;
+}
+
+function disconnectTeleopStream() {
+  if (teleopCtrl.sse) {
+    teleopCtrl.sse.close();
+    teleopCtrl.sse = null;
+  }
+}
+
+async function saveCurrentReplay() {
+  if (!state.playMode || state.busy) return;
+  const steps = state.sceneData?.step_count ?? 0;
+  if (steps <= 0) {
+    showToast('当前步数为 0，请先操作机械臂再保存回放');
     return;
   }
-  if (state.busy || state.stepping || !state.sceneData) return;
-  state.stepping = true;
-  const g = state.gripperClosed ? 1.0 : -1.0;
+  clearTeleopInput({ sendZero: true });
+  setLoading(true, `正在确定性重演 ${steps} 步并编码双视口水印 MP4 + JSONL 回放...`);
   try {
-    const res = await api('/api/step', {
-      action: [dx, dy, dz, rx, ry, rz, g],
-      repeat,
-      shadows: document.getElementById('chk-shadows').checked,
-      cam_size: getDesiredCamSize(),
+    const res = await api('/api/play/save_replay', {
+      project_kind: state.activeProject?.kind || state.sceneData?.mode || 'public',
+      project_id: state.activeProject?.id || state.sceneData?.meta?.scene_id || 'scene',
+      project_label: state.activeProject?.label || state.sceneData?.meta?.label || 'scene',
     });
-    applyStateUpdate(res);
+    const statusEl = document.getElementById('teleop-replay-status');
+    const verified = res.summary?.replay_verified ? '✅ 复现一致' : '⚠ 存在微小数值偏差';
+    const mp4Info = res.files?.mp4 ? 'replay.mp4 + ' : '';
+    if (statusEl) {
+      statusEl.classList.remove('hidden');
+      statusEl.textContent = `💾 已保存回放 (${steps} 步 · ${verified})：${res.replay_dir}/ (${mp4Info}trajectory-steps.jsonl + trajectory.json)`;
+    }
+    showToast(`回放已保存至 ${res.replay_dir}/ (${verified})`);
   } catch (err) {
-    showToast('执行动作失败: ' + err.message);
+    showToast('保存回放失败: ' + err.message);
   } finally {
-    state.stepping = false;
+    setLoading(false);
+    updateSaveReplayButtons(state.sceneData?.step_count ?? 0);
   }
 }
 
@@ -1609,6 +1879,9 @@ document.getElementById('btn-driver-exit-zen').addEventListener('click', () => {
   showToast('已退出驾驶员视图，恢复 3D 视口（仍处于试玩模式）');
 });
 
+document.getElementById('btn-driver-save-replay')?.addEventListener('click', saveCurrentReplay);
+document.getElementById('btn-play-save-replay')?.addEventListener('click', saveCurrentReplay);
+
 document.getElementById('btn-driver-reset').addEventListener('click', () => {
   document.getElementById('btn-play-reset').click();
 });
@@ -1621,18 +1894,20 @@ document.getElementById('btn-play-start').addEventListener('click', async () => 
   if (!state.sceneData || state.busy) return;
   const wantDriver = state.driverModePref;
   const camSize = wantDriver || document.getElementById('chk-pixel-128').checked ? 128 : 256;
-  setLoading(true, wantDriver ? '正在进入驾驶员模式 (128×128 选手视窗)...' : '正在冻结当前布局并进入试玩模式...');
+  setLoading(true, wantDriver ? '正在进入驾驶员模式 (128×128 选手视窗)...' : '正在冻结当前布局并进入 20Hz 实时试玩...');
   try {
     const res = await api('/api/play/start', { cam_size: camSize });
     state.gripperClosed = false;
     syncGripperButton();
+    document.getElementById('teleop-replay-status')?.classList.add('hidden');
     applyStateUpdate(res);
+    sendTeleopInput(true);
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
       document.activeElement.blur();
     }
     showToast(wantDriver
-      ? '已进入驾驶员模式：128×128 双目视窗 + 键盘控制已就绪 (Esc 可切回 3D 视口)'
-      : '已进入试玩模式 (Play Mode)，退出时自动还原布局');
+      ? '已进入驾驶员模式：20Hz 实时遥操 + 128×128 双目视窗已就绪 (Esc 切回 3D)'
+      : '已进入 20Hz 实时试玩模式（按住即走、松手停表，退出自动还原布局）');
   } catch (err) {
     showToast('进入试玩失败: ' + err.message);
   } finally {
@@ -1642,12 +1917,16 @@ document.getElementById('btn-play-start').addEventListener('click', async () => 
 
 document.getElementById('btn-play-reset').addEventListener('click', async () => {
   if (!state.playMode || state.busy) return;
+  clearTeleopInput({ sendZero: true });
   setLoading(true, '正在瞬间恢复初始布局...');
   try {
     const res = await api('/api/play/reset', { cam_size: getDesiredCamSize() });
     state.gripperClosed = false;
     syncGripperButton();
+    document.getElementById('teleop-replay-status')?.classList.add('hidden');
     applyStateUpdate(res);
+    updateTeleopStatePill('paused');
+    sendTeleopInput(true);
     if (document.activeElement && typeof document.activeElement.blur === 'function') {
       document.activeElement.blur();
     }
@@ -1661,6 +1940,7 @@ document.getElementById('btn-play-reset').addEventListener('click', async () => 
 
 document.getElementById('btn-play-stop').addEventListener('click', async () => {
   if (!state.playMode || state.busy) return;
+  clearTeleopInput({ sendZero: true });
   const restoreCamSize = (state.driverModeActive ? state.preDriverPixel128 : document.getElementById('chk-pixel-128').checked) ? 128 : 256;
   setLoading(true, '正在退出试玩并还原编辑布局...');
   try {
@@ -1988,28 +2268,79 @@ document.getElementById('btn-add-goal').addEventListener('click', () => {
   scheduleAutoSave();
 });
 
-// Teleop buttons (hold Shift for 0.25x precision; hold Alt to cancel WASD inversion)
+// Teleop buttons: press-and-hold continuous 20Hz motion (Shift = 0.25x speed, Alt = invert WASD)
 document.querySelectorAll('.teleop-grid [data-act]').forEach((btn) => {
-  btn.addEventListener('click', (e) => {
-    const scale = e.shiftKey ? 0.25 : 1.0;
-    const invertSign = btn.dataset.wasd === '1' && e.altKey ? -1 : 1;
-    const vals = btn.dataset.act.split(',').map((v) => Number(v) * scale * invertSign);
-    stepRobot(...vals, e.shiftKey ? 3 : 4);
-  });
+  const actVec = btn.dataset.act.split(',').map(Number);
+  const isWasd = btn.dataset.wasd === '1';
+
+  const startHold = (e) => {
+    if (!state.playMode) {
+      showToast('请先点击顶部「▶ 试玩 (Play)」再操作机械臂');
+      return;
+    }
+    if (state.busy || !state.sceneData) return;
+    e.preventDefault();
+    teleopCtrl.shift = Boolean(e.shiftKey);
+    teleopCtrl.alt = Boolean(e.altKey);
+    updatePrecisionBadge(teleopCtrl.shift);
+    updateAltUninvertBadge(teleopCtrl.alt);
+    teleopCtrl.pointerAct = actVec;
+    teleopCtrl.pointerWasd = isWasd;
+    btn.classList.add('holding');
+    sendTeleopInput(true);
+  };
+
+  const stopHold = () => {
+    if (teleopCtrl.pointerAct === actVec) {
+      teleopCtrl.pointerAct = null;
+      teleopCtrl.pointerWasd = false;
+      btn.classList.remove('holding');
+      sendTeleopInput(true);
+    }
+  };
+
+  btn.addEventListener('pointerdown', startHold);
+  btn.addEventListener('pointerup', stopHold);
+  btn.addEventListener('pointerleave', stopHold);
+  btn.addEventListener('pointercancel', stopHold);
 });
 
 document.getElementById('btn-gripper-toggle').addEventListener('click', () => {
-  if (state.busy || state.stepping || !state.sceneData) return;
+  if (!state.playMode) {
+    showToast('请先点击顶部「▶ 试玩 (Play)」再操作机械臂');
+    return;
+  }
+  if (state.busy || !state.sceneData) return;
   state.gripperClosed = !state.gripperClosed;
   syncGripperButton();
-  // Panda gripper needs ~15-18 steps at 20Hz to fully close or open
-  stepRobot(0, 0, 0, 0, 0, 0, 18);
+  sendTeleopInput(true);
 });
 
-document.getElementById('btn-wait-step').addEventListener('click', () => {
-  if (state.busy || state.stepping || !state.sceneData) return;
-  stepRobot(0, 0, 0, 0, 0, 0, 15);
-});
+{
+  const waitBtn = document.getElementById('btn-wait-step');
+  const startWait = (e) => {
+    if (!state.playMode) {
+      showToast('请先点击顶部「▶ 试玩 (Play)」再操作机械臂');
+      return;
+    }
+    if (state.busy || !state.sceneData) return;
+    e.preventDefault();
+    teleopCtrl.pointerWait = true;
+    waitBtn.classList.add('holding');
+    sendTeleopInput(true);
+  };
+  const stopWait = () => {
+    if (teleopCtrl.pointerWait) {
+      teleopCtrl.pointerWait = false;
+      waitBtn.classList.remove('holding');
+      sendTeleopInput(true);
+    }
+  };
+  waitBtn.addEventListener('pointerdown', startWait);
+  waitBtn.addEventListener('pointerup', stopWait);
+  waitBtn.addEventListener('pointerleave', stopWait);
+  waitBtn.addEventListener('pointercancel', stopWait);
+}
 
 document.getElementById('chk-robot').addEventListener('change', (e) => {
   worldRoot.traverse((obj) => {
@@ -2021,17 +2352,7 @@ document.getElementById('chk-pixel-128').addEventListener('change', (e) => {
   const use128 = e.target.checked;
   applyPixel128Class(use128);
   refreshCamerasNow(use128 ? 128 : 256);
-});
-
-document.getElementById('chk-shadows').addEventListener('change', () => {
-  const shadows = document.getElementById('chk-shadows').checked;
-  dirLight.castShadow = shadows;
-  renderer.shadowMap.enabled = shadows;
-  renderer.shadowMap.needsUpdate = true;
-  worldRoot.traverse((obj) => {
-    if (obj.isMesh && obj.material) obj.material.needsUpdate = true;
-  });
-  showToast(shadows ? '已开启 3D 视口阴影' : '已关闭 3D 视口阴影');
+  if (state.playMode) sendTeleopInput(true);
 });
 
 // Shift "breath-hold" precision & Alt WASD un-invert indicators
@@ -2043,8 +2364,8 @@ function updatePrecisionBadge(isShift) {
   const banner = document.getElementById('driver-shift-banner');
   if (banner) {
     banner.innerHTML = active
-      ? '🎯 <strong>屏息微调已激活 ×0.25</strong> · 释放 Shift 恢复常规速度'
-      : '<kbd>Shift</kbd> 按住屏息微调 ×0.25';
+      ? '🎯 <strong>屏息降速已激活 ×0.25</strong> · 释放 Shift 恢复常规速度'
+      : '<kbd>Shift</kbd> 按住屏息降速 ×0.25';
   }
 }
 
@@ -2062,23 +2383,50 @@ function updateAltUninvertBadge(isAlt) {
 }
 
 window.addEventListener('keyup', (e) => {
-  if (e.key === 'Shift') updatePrecisionBadge(false);
+  if (e.key === 'Shift') {
+    teleopCtrl.shift = false;
+    updatePrecisionBadge(false);
+    if (state.playMode) sendTeleopInput(false);
+  }
   if (e.key === 'Alt') {
     if (state.playMode) e.preventDefault();
+    teleopCtrl.alt = false;
     updateAltUninvertBadge(false);
+    if (state.playMode) sendTeleopInput(false);
+  }
+  const k = e.key.toLowerCase();
+  if (teleopCtrl.keys.has(k)) {
+    teleopCtrl.keys.delete(k);
+    if (state.playMode) sendTeleopInput(false);
   }
 });
+
 window.addEventListener('blur', () => {
+  clearTeleopInput({ sendZero: true });
   updatePrecisionBadge(false);
   updateAltUninvertBadge(false);
 });
 
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && state.playMode) {
+    clearTeleopInput({ sendZero: true });
+    updatePrecisionBadge(false);
+    updateAltUninvertBadge(false);
+  }
+});
+
 // Keyboard shortcuts
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Shift') updatePrecisionBadge(true);
+  if (e.key === 'Shift') {
+    teleopCtrl.shift = true;
+    updatePrecisionBadge(true);
+    if (state.playMode) sendTeleopInput(false);
+  }
   if (e.key === 'Alt') {
     if (state.playMode) e.preventDefault();
+    teleopCtrl.alt = true;
     updateAltUninvertBadge(true);
+    if (state.playMode) sendTeleopInput(false);
   }
   // Ctrl+S / Ctrl+Z / Ctrl+Y work globally in Edit Mode (even if focus is on buttons)
   if ((e.ctrlKey || e.metaKey) && !state.playMode) {
@@ -2110,40 +2458,26 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (state.playMode && document.getElementById('chk-kbd-teleop').checked) {
-    const map = {
-      w: [-0.6, 0, 0, 0, 0, 0],
-      s: [0.6, 0, 0, 0, 0, 0],
-      a: [0, -0.6, 0, 0, 0, 0],
-      d: [0, 0.6, 0, 0, 0, 0],
-      q: [0, 0, 0, 0, 0, 0.6],
-      e: [0, 0, 0, 0, 0, -0.6],
-      r: [0, 0, 0.6, 0, 0, 0],
-      f: [0, 0, -0.6, 0, 0, 0],
-      arrowup: [0, 0, 0, 0, 0.6, 0],
-      arrowdown: [0, 0, 0, 0, -0.6, 0],
-      arrowleft: [0, 0, 0, 0.6, 0, 0],
-      arrowright: [0, 0, 0, -0.6, 0, 0],
-    };
     const k = e.key.toLowerCase();
-    if (map[k]) {
+    if (TELEOP_KEY_MAP[k] || k === 'p') {
       e.preventDefault();
-      updatePrecisionBadge(e.shiftKey);
-      updateAltUninvertBadge(e.altKey);
-      const scale = e.shiftKey ? 0.25 : 1.0;
-      const isWasd = k === 'w' || k === 'a' || k === 's' || k === 'd';
-      const invertSign = isWasd && e.altKey ? -1 : 1;
-      const vals = map[k].map((v) => v * scale * invertSign);
-      stepRobot(...vals, e.shiftKey ? 3 : 4);
+      teleopCtrl.shift = Boolean(e.shiftKey);
+      teleopCtrl.alt = Boolean(e.altKey);
+      updatePrecisionBadge(teleopCtrl.shift);
+      updateAltUninvertBadge(teleopCtrl.alt);
+      if (!teleopCtrl.keys.has(k)) {
+        teleopCtrl.keys.add(k);
+        sendTeleopInput(false);
+      }
       return;
     }
     if (e.code === 'Space') {
       e.preventDefault();
-      document.getElementById('btn-gripper-toggle').click();
-      return;
-    }
-    if (k === 'p') {
-      e.preventDefault();
-      document.getElementById('btn-wait-step').click();
+      if (!e.repeat && !state.busy && state.sceneData) {
+        state.gripperClosed = !state.gripperClosed;
+        syncGripperButton();
+        sendTeleopInput(true);
+      }
       return;
     }
   } else if (!state.playMode) {
@@ -2178,7 +2512,7 @@ async function renderHdCamera() {
     const res = await api('/api/render_camera', {
       camera_name: cam,
       size,
-      shadows: document.getElementById('chk-shadows').checked,
+      shadows: false,
     });
     document.getElementById('hd-img').src = `data:image/jpeg;base64,${res.image_jpeg_base64}`;
   } catch (err) {
@@ -2189,11 +2523,57 @@ async function renderHdCamera() {
 }
 document.getElementById('btn-render-hd').addEventListener('click', renderHdCamera);
 
+function getMeasuredRefStepsForCurrentScene() {
+  const run = state.lastPlayRun;
+  if (!run || run.projectKey !== getCurrentProjectKey() || !(run.totalSteps > 0)) return null;
+  const goalsLen = Math.max(1, state.spec?.goals?.length || 1);
+  let vals = [];
+  if (run.recommendedRefSteps?.length === goalsLen) {
+    vals = run.recommendedRefSteps.map((v) => Math.max(1, Math.round(Number(v))));
+  } else if (run.perTargetSteps?.length === goalsLen) {
+    vals = run.perTargetSteps.map((v) => Math.max(1, Math.round(Number(v || run.totalSteps))));
+  } else {
+    vals = Array(goalsLen).fill(Math.max(1, Math.round(run.allAttainmentStep || run.totalSteps)));
+  }
+  return { vals, run };
+}
+
+function syncFillMeasuredStepsButton() {
+  const btn = document.getElementById('btn-fill-measured-steps');
+  if (!btn) return;
+  const info = getMeasuredRefStepsForCurrentScene();
+  if (!info) {
+    btn.classList.add('hidden');
+    return;
+  }
+  const tag = info.run.allGoalsSatisfied ? '通关实测' : '上次实测';
+  btn.textContent = `⚡ 填入${tag}: ${info.vals.join(', ')}`;
+  btn.classList.remove('hidden');
+}
+
+document.getElementById('btn-fill-measured-steps')?.addEventListener('click', () => {
+  const info = getMeasuredRefStepsForCurrentScene();
+  if (!info) {
+    showToast('当前题目暂无试玩实测步数');
+    return;
+  }
+  document.getElementById('exp-ref-steps').value = info.vals.join(', ');
+  const maxInput = document.getElementById('exp-max-steps');
+  const maxRef = Math.max(...info.vals);
+  if (maxInput && Number(maxInput.value) < Math.ceil(maxRef * 1.5)) {
+    const suggestedMax = Math.ceil((maxRef * 1.5) / 50) * 50;
+    showToast(`已填入实测 reference_steps: ${info.vals.join(', ')}（提示：建议 max_steps ≥ ${suggestedMax}）`);
+  } else {
+    showToast(`已填入实测 reference_steps: ${info.vals.join(', ')}`);
+  }
+});
+
 document.getElementById('btn-export-modal').addEventListener('click', () => {
   document.getElementById('export-result').classList.add('hidden');
   const goalsLen = Math.max(1, state.spec?.goals?.length || 1);
   document.getElementById('exp-ref-steps').value =
     goalsLen === 1 ? '700' : Array(goalsLen).fill('1100').join(', ');
+  syncFillMeasuredStepsButton();
   document.getElementById('export-modal').classList.remove('hidden');
 });
 
@@ -2257,6 +2637,27 @@ const tmpVec = new THREE.Vector3();
 function animate() {
   requestAnimationFrame(animate);
   if (state.driverModeActive) return;
+
+  // Smooth 60 FPS pose interpolation between 20Hz MuJoCo SSE frames
+  if (state.playMode && bodyInterp.size > 0) {
+    const now = performance.now();
+    for (const [bid, tr] of bodyInterp.entries()) {
+      const grp = bodyGroups.get(bid);
+      if (!grp) continue;
+      const alpha = tr.durationMs > 0 ? Math.min(1, (now - tr.startMs) / tr.durationMs) : 1;
+      grp.position.lerpVectors(tr.fromPos, tr.toPos, alpha);
+      grp.quaternion.slerpQuaternions(tr.fromQuat, tr.toQuat, alpha);
+    }
+    // Keep 3D item labels smoothly attached to lifted/moved objects
+    for (const it of state.sceneData?.items || []) {
+      const grp = bodyGroups.get(String(it.body_id));
+      const anchor = itemAnchors.get(it.name);
+      if (grp && anchor) {
+        anchor.position.copy(grp.position);
+      }
+    }
+  }
+
   orbit.update();
   renderer.render(scene, camera);
 

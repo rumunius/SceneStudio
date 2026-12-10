@@ -36,6 +36,7 @@
         <input id="chk-driver-mode" type="checkbox" /> 🥽 驾驶员模式
       </label>
       <button id="btn-play-start" class="btn btn-play">▶ 试玩 (Play)</button>
+      <button id="btn-play-save-replay" class="btn btn-accent hidden" title="保存本次试玩回放（replay.mp4 带步数水印 + trajectory-steps.jsonl + 元数据，独立存于 replays/）" disabled>💾 保存回放</button>
       <button id="btn-play-reset" class="btn btn-warn hidden" title="瞬间恢复到进入试玩时的初始状态">↺ 重开本局</button>
       <button id="btn-play-stop" class="btn btn-danger hidden" title="退出试玩并还原所有物品与机械臂">■ 退出并还原</button>
     </div>
@@ -62,6 +63,7 @@
         <span id="driver-project-label" class="driver-project-label">-</span>
       </div>
       <div class="driver-actions">
+        <button id="btn-driver-save-replay" class="btn btn-accent" title="保存本次试玩回放（replay.mp4 带步数水印 + trajectory-steps.jsonl + 元数据，独立存于 replays/）" disabled>💾 保存回放</button>
         <button id="btn-driver-reset" class="btn btn-warn" title="瞬间恢复到进入试玩时的初始状态">↺ 重开本局</button>
         <button id="btn-driver-exit-zen" class="btn" title="退出驾驶员禅模式并恢复 3D 编辑器视角 (Esc)">👁 退出驾驶员视图 (Esc)</button>
         <button id="btn-driver-stop" class="btn btn-danger" title="退出试玩并还原所有物品与机械臂">■ 退出并还原</button>
@@ -149,7 +151,6 @@
       <div class="viewport-hud top-left">
         <label class="toggle-chip"><input id="chk-labels" type="checkbox" checked /> 物体标签</label>
         <label class="toggle-chip"><input id="chk-robot" type="checkbox" checked /> 显示机械臂</label>
-        <label class="toggle-chip"><input id="chk-shadows" type="checkbox" checked /> 3D 阴影</label>
       </div>
 
       <div class="viewport-hud top-right notranslate" id="goal-hud" translate="no">
@@ -223,54 +224,55 @@
 
       <div class="section" id="teleop-section">
         <div class="section-title">
-          <span>机械臂手操试玩 <span id="precision-badge" class="badge small hidden" style="color:#ffe08a;border-color:#d29922;">🎯 屏息微调 ×0.25</span> <span id="alt-invert-badge" class="badge small hidden" style="color:#8be9fd;border-color:#38bdf8;">⇄ 已反转 WASD</span></span>
+          <span>机械臂实时遥操 <span id="teleop-state-pill" class="badge small teleop-pill hidden">⏸ 停表</span> <span id="precision-badge" class="badge small hidden" style="color:#ffe08a;border-color:#d29922;">🎯 屏息 ×0.25</span> <span id="alt-invert-badge" class="badge small hidden" style="color:#8be9fd;border-color:#38bdf8;">⇄ 反转 WASD</span></span>
           <div class="row" style="gap:8px;">
             <label class="small driver-teleop-check" title="勾选后进入试玩自动开启驾驶员禅模式"><input id="chk-driver-mode-teleop" type="checkbox" /> 驾驶员模式</label>
             <label class="small"><input id="chk-kbd-teleop" type="checkbox" checked /> 键盘控制</label>
           </div>
         </div>
         <div id="teleop-locked-hint" class="muted small" style="margin-bottom:6px;">
-          当前为「编辑模式」。点击顶部 <strong>▶ 试玩 (Play)</strong> 进入试玩，退出时自动还原布局。
+          当前为「编辑模式」。点击顶部 <strong>▶ 试玩 (Play)</strong> 进入 20Hz 实时遥操，退出时自动还原布局。
         </div>
         <div class="driver-hud-strip" id="driver-hud-strip">
           <div class="driver-modifier-stack">
             <div class="driver-shift-banner" id="driver-shift-banner">
-              <kbd>Shift</kbd> 按住屏息微调 ×0.25
+              <kbd>Shift</kbd> 按住屏息降速 ×0.25
             </div>
             <div class="driver-alt-banner" id="driver-alt-banner">
               <kbd>Alt</kbd> 按住反转 WASD
             </div>
           </div>
           <div class="driver-keymap-grid">
-            <span><kbd>WASD</kbd> 水平</span>
+            <span><kbd>WASD</kbd> 水平(可斜向)</span>
             <span><kbd>R</kbd>/<kbd>F</kbd> 升降</span>
             <span><kbd>Q</kbd>/<kbd>E</kbd> Yaw</span>
             <span><kbd>↑↓←→</kbd> 姿态</span>
             <span><kbd>Space</kbd> 夹爪</span>
-            <span><kbd>P</kbd> 落稳</span>
+            <span><kbd>P</kbd> 按住落稳</span>
           </div>
         </div>
         <div class="teleop-grid" id="teleop-controls">
-          <button class="btn btn-sm" data-wasd="1" data-act="0,-0.6,0,0,0,0">← +Y (A)</button>
-          <button class="btn btn-sm" data-wasd="1" data-act="-0.6,0,0,0,0,0">↑ +X (W)</button>
-          <button class="btn btn-sm" data-wasd="1" data-act="0,0.6,0,0,0,0">→ -Y (D)</button>
-          <button class="btn btn-sm" data-act="0,0,0.6,0,0,0">⬆ 上升 (R)</button>
-          <button class="btn btn-sm" data-wasd="1" data-act="0.6,0,0,0,0,0">↓ -X (S)</button>
-          <button class="btn btn-sm" data-act="0,0,-0.6,0,0,0">⬇ 下降 (F)</button>
-          <button class="btn btn-sm" data-act="0,0,0,0,0,0.6">↻ Yaw- (Q)</button>
+          <button class="btn btn-sm" data-wasd="1" data-act="0,-1,0,0,0,0">← +Y (A)</button>
+          <button class="btn btn-sm" data-wasd="1" data-act="-1,0,0,0,0,0">↑ +X (W)</button>
+          <button class="btn btn-sm" data-wasd="1" data-act="0,1,0,0,0,0">→ -Y (D)</button>
+          <button class="btn btn-sm" data-act="0,0,1,0,0,0">⬆ 上升 (R)</button>
+          <button class="btn btn-sm" data-wasd="1" data-act="1,0,0,0,0,0">↓ -X (S)</button>
+          <button class="btn btn-sm" data-act="0,0,-1,0,0,0">⬇ 下降 (F)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,0,1">↻ Yaw- (Q)</button>
           <button class="btn btn-sm" id="btn-gripper-toggle">夹爪: 已张开</button>
-          <button class="btn btn-sm" data-act="0,0,0,0,0,-0.6">↺ Yaw+ (E)</button>
-          <button class="btn btn-sm" data-act="0,0,0,0.6,0,0">↶ 左滚 (←)</button>
-          <button class="btn btn-sm" data-act="0,0,0,0,0.6,0">⤵ 俯 Pitch (↑)</button>
-          <button class="btn btn-sm" data-act="0,0,0,-0.6,0,0">↷ 右滚 (→)</button>
-          <button class="btn btn-sm" id="btn-wait-step" title="保持当前位置与夹爪不变，推进 15 步观察物体落稳 (P)">⏸ 等待落稳 (P)</button>
-          <button class="btn btn-sm" data-act="0,0,0,0,-0.6,0">⤴ 仰 Pitch (↓)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,0,-1">↺ Yaw+ (E)</button>
+          <button class="btn btn-sm" data-act="0,0,0,1,0,0">↶ 左滚 (←)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,1,0">⤵ 俯 Pitch (↑)</button>
+          <button class="btn btn-sm" data-act="0,0,0,-1,0,0">↷ 右滚 (→)</button>
+          <button class="btn btn-sm" id="btn-wait-step" title="按住保持位姿并推进物理仿真 (P)">⏸ 按住落稳 (P)</button>
+          <button class="btn btn-sm" data-act="0,0,0,0,-1,0">⤴ 仰 Pitch (↓)</button>
           <span></span>
         </div>
         <div class="row between small muted teleop-telemetry" style="margin-top:6px;">
           <span id="robot-eef-text">EEF: -</span>
           <span id="step-count-text">Steps: 0</span>
         </div>
+        <div id="teleop-replay-status" class="small muted hidden" style="margin-top:5px;"></div>
       </div>
     </aside>
   </main>
@@ -379,7 +381,11 @@
         <label>最大步数 (max_steps)
           <input id="exp-max-steps" type="number" value="800" min="1" />
         </label>
-        <label>参考步数 (reference_steps，逗号分隔)
+        <label>
+          <span class="row between" style="align-items:center; gap:6px;">
+            <span>参考步数 (reference_steps，逗号分隔)</span>
+            <button id="btn-fill-measured-steps" type="button" class="btn btn-xs btn-accent hidden" title="一键填入最近一次试玩的实测步数">⚡ 填入实测</button>
+          </span>
           <input id="exp-ref-steps" type="text" value="700" />
         </label>
         <label>随机种子 (seed)

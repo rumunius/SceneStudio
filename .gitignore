@@ -9,6 +9,7 @@ __pycache__/
 projects/*.json
 custom-scene-pack/
 exports/
+replays/
 *.bddl
 *.npy
 
