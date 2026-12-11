@@ -2156,6 +2156,10 @@ class StudioEngine:
             self.env.sim.model.body_quat[:] = saved_body_quat
         if saved_goals:
             self.env.env.parsed_problem["goal_state"] = saved_goals
+        # Clear solver warmstart accelerations left over from env.reset()'s
+        # randomized placement so set_init_state() -> sim.forward() is strictly
+        # bit-deterministic across repeated resets (play start / reset / save_replay).
+        self.env.sim.data.qacc_warmstart[:] = 0.0
         obs = self.env.set_init_state(snapshot)
         return obs
 
